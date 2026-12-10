@@ -2060,3 +2060,19 @@ body.nm-rgf-reveal .mobile-toolbar {
 		transition: none;
 	}
 }
+
+/* ---- Bigger touch area for the search button (tap and long press) ---- */
+.mobile-navbar .mobile-navbar-action-quick-switcher {
+	position: relative;
+	touch-action: none;
+}
+
+.mobile-navbar .mobile-navbar-action-quick-switcher::after {
+	content: '';
+	position: absolute;
+	top: 50%;
+	left: 50%;
+	width: max(100% + 12px, 60px);
+	height: 64px;
+	transform: translate(-50%, -50%);
+}
