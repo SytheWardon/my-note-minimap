@@ -1601,16 +1601,6 @@ html body.nm-hold-lite.nm-hold-lite .workspace-tab-header-container {
 @media (prefers-reduced-motion: reduce) {
 	.nm-slider-row .nm-slider-value, .nm-slider-wrap .nm-slider-bubble { transition: none; }
 }
-.nm-slider-row .nm-slider-value.nm-pop {
-	animation: nm-value-pop 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
-}
-@keyframes nm-value-pop {
-	0% { transform: scale(1.3); color: var(--text-accent); }
-	100% { transform: scale(1); color: var(--text-muted); }
-}
-@media (prefers-reduced-motion: reduce) {
-	.nm-slider-row .nm-slider-value.nm-pop { animation: none; }
-}
 
 /* ---- Page bubble ----
    A pill that grows out of the bar beside the thumb while the note scrolls and says which page you are on. The
@@ -2042,11 +2032,12 @@ body {
 body.nm-rgf-freeze .app-container {
 	background-color: var(--background-primary);
 }
-body.nm-rgf-freeze .workspace,
-body.nm-rgf-freeze .mobile-navbar,
-body.nm-rgf-freeze .mobile-toolbar {
-	opacity: 0 !important;
-	transition: none !important;
+/* The class is doubled on purpose: that outranks the reveal rule below and the app's own rules, so no override flag is needed. */
+body.nm-rgf-freeze.nm-rgf-freeze .workspace,
+body.nm-rgf-freeze.nm-rgf-freeze .mobile-navbar,
+body.nm-rgf-freeze.nm-rgf-freeze .mobile-toolbar {
+	opacity: 0;
+	transition: none;
 }
 body.nm-rgf-reveal .workspace,
 body.nm-rgf-reveal .mobile-navbar,
@@ -2059,20 +2050,4 @@ body.nm-rgf-reveal .mobile-toolbar {
 	body.nm-rgf-reveal .mobile-toolbar {
 		transition: none;
 	}
-}
-
-/* ---- Bigger touch area for the search button (tap and long press) ---- */
-.mobile-navbar .mobile-navbar-action-quick-switcher {
-	position: relative;
-	touch-action: none;
-}
-
-.mobile-navbar .mobile-navbar-action-quick-switcher::after {
-	content: '';
-	position: absolute;
-	top: 50%;
-	left: 50%;
-	width: max(100% + 12px, 60px);
-	height: 64px;
-	transform: translate(-50%, -50%);
 }

@@ -28,7 +28,7 @@ const UPDATE_EVERY_MS = 24 * 60 * 60 * 1000; // the automatic check runs at most
 // The version of this code. It travels inside main.js, so it is always the version that is actually running (Obsidian
 // only reads manifest.json at start-up, and reading it from disk ourselves caused a hitch). Keep it equal to the
 // version in manifest.json; the release workflow refuses to publish if they differ.
-const PLUGIN_VERSION = '7.0.7';
+const PLUGIN_VERSION = '8.0.0';
 
 // 1 if version a is newer than b, -1 if older, 0 if the same ("1.2.3" style, a leading "v" is ignored).
 function cmpVer(a, b) {
@@ -137,7 +137,7 @@ const ROW = LINE_H + GAP; // px from one bar to the next
 // One clock for everything that fades in and out while the note moves (the page bubble and the scrollbar's track):
 // how long the note must be still before they start to go (just long enough to ride over a single stalled frame),
 // and how long they take to go and to come back. Both parts always move together on these.
-const NM_QUIET = 160;
+const NM_QUIET = 260;
 const NM_HIDE_MS = 1000;
 const NM_SHOW_MS = 320;
 // The highlighted band on the minimap is always this tall, wherever you are and however much of the note fits on screen.
@@ -1183,8 +1183,10 @@ class FullScreenGuard {
 //     opens the note in the current tab. They follow a note when it is renamed or moved, and go when it is deleted.
 // Everything is off (no listeners at all) while Settings > Page bookmarks is off.
 // ---------------------------------------------------------------------------------------------------------------
-const BM_HOLD_MS = 380; // how long the search button is held before the menu opens
-const BM_MOVE_PX = 24; // moving the finger further than this is a swipe, not a hold
+const BM_HOLD_MS = 480; // how long the search button is held before the menu opens
+const BM_MOVE_PX = 20; // moving the finger further than this is a swipe, not a hold (a thumb on a small screen drifts a little)
+const BM_SLOP_UP = 22; // px: a press this far above the search button still counts as on it
+const BM_SLOP_SIDE = 10; // px: and this far to either side (never into a neighbouring button)
 
 // ---------------------------------------------------------------------------------------------------------------
 // Keeping a pop-up clear of the on-screen keyboard
@@ -1659,6 +1661,33 @@ class PageBookmarks {
 		return searchButtonOf(el);
 	}
 
+	// The search button for a press: the button itself, or a press that lands just outside it (above the bar, in the
+	// bar's padding, or beside the icon). The bar's buttons are small on a phone and a thumb rarely lands dead on one,
+	// so the zone is the button's box made bigger, never reaching into the buttons next to it.
+	searchHit(e) {
+		const direct = this.searchButton(e.target);
+		if (direct) return direct;
+		if (e.pointerType === 'mouse') return null;
+		const nav = document.querySelector('.mobile-navbar');
+		const btn = nav ? nav.querySelector('.mobile-navbar-action-quick-switcher') : null;
+		if (!btn || !btn.offsetParent) return null;
+		const r = btn.getBoundingClientRect();
+		if (!r.width || !r.height) return null;
+		let left = r.left - BM_SLOP_SIDE;
+		let right = r.right + BM_SLOP_SIDE;
+		for (const sib of Array.from(nav.querySelectorAll('.mobile-navbar-action'))) {
+			if (sib === btn) continue;
+			const sr = sib.getBoundingClientRect();
+			if (sr.right <= r.left + 1 && sr.right > left) left = Math.max(left, sr.right);
+			if (sr.left >= r.right - 1 && sr.left < right) right = Math.min(right, sr.left);
+		}
+		const top = r.top - BM_SLOP_UP;
+		const bottom = Math.max(r.bottom, window.innerHeight);
+		const x = e.clientX;
+		const y = e.clientY;
+		return x >= left && x <= right && y >= top && y <= bottom ? btn : null;
+	}
+
 	start() {
 		if (this.on) return;
 		this.on = true;
@@ -1701,7 +1730,7 @@ class PageBookmarks {
 		this.eating = false; // a new touch begins: whatever click was waiting is over
 		this.cancel();
 		if (e.pointerType === 'mouse' && e.button !== 0) return;
-		const btn = this.searchButton(e.target);
+		const btn = this.searchHit(e);
 		if (!btn) return;
 		this.hold = { x: e.clientX, y: e.clientY, btn };
 		this.timer = window.setTimeout(() => this.fire(), BM_HOLD_MS);
@@ -5451,6 +5480,7 @@ class NoteMinimapPlugin extends Plugin {
 		st.ro = new ResizeObserver((entries) => {
 			st.mx = null;
 			st.rect = null;
+			st.pageGeo = null;
 			// The canvas depends on the strip's size, not on how tall the note's text is. The note's content
 			// changes height on almost every edit, so that alone must not trigger a redraw of the canvas.
 			for (const en of entries) {
@@ -6344,6 +6374,12 @@ class NoteMinimapPlugin extends Plugin {
 		st.roContent = null;
 		st.scroller.removeEventListener('scroll', st.onScroll);
 		st.scroller.removeEventListener('touchstart', st.onUser);
+		if (st.onTouchOn) {
+			st.scroller.removeEventListener('touchstart', st.onTouchOn);
+			st.scroller.removeEventListener('touchend', st.onTouchOff);
+			st.scroller.removeEventListener('touchcancel', st.onTouchOff);
+		}
+		st.touching = false;
 		st.scroller.removeEventListener('wheel', st.onUser);
 		st.scroller.style.scrollBehavior = st.prevBehavior || '';
 		st.scroller = null;
@@ -6385,6 +6421,16 @@ class NoteMinimapPlugin extends Plugin {
 				this.observeContent(st, sc);
 			}
 			sc.addEventListener('scroll', st.onScroll, { passive: true });
+			st.onTouchOn = () => {
+				st.touching = true;
+			};
+			st.onTouchOff = () => {
+				st.touching = false;
+				st.pageLastMove = Math.max(st.pageLastMove || 0, performance.now() - NM_QUIET / 2); // a short grace, then it goes
+			};
+			sc.addEventListener('touchstart', st.onTouchOn, { passive: true });
+			sc.addEventListener('touchend', st.onTouchOff, { passive: true });
+			sc.addEventListener('touchcancel', st.onTouchOff, { passive: true });
 			sc.addEventListener('touchstart', st.onUser, { passive: true });
 			sc.addEventListener('wheel', st.onUser, { passive: true });
 		}
@@ -6413,6 +6459,7 @@ class NoteMinimapPlugin extends Plugin {
 		const s = this.settings;
 		const sb = s.style === 'scrollbar';
 		const left = s.side === 'left';
+		st.pageGeo = null;
 
 		st.el.toggleClass('nm-scrollbar', sb);
 		st.el.toggleClass('nm-has-arrows', sb && s.showArrows);
@@ -6500,4 +6547,3174 @@ class NoteMinimapPlugin extends Plugin {
 			this.applyPaletteVars(st);
 		}
 
-		st.el.toggleClass('nm-sized', !sb && !(s.to
+		st.el.toggleClass('nm-sized', !sb && !(s.top <= 0 && s.height >= 100));
+		st.findEl = null;
+		this.syncFind(st); // the margins may have changed: keep clear of the Find bar if it is open
+
+		if (st.style !== s.style) {
+			this.dropGroove(st); // a fold left over from the other style must not carry across
+			if (st.groove) st.groove.folded = false;
+			st.style = s.style;
+			st.text = null;
+			st.stripH = 0;
+			st.lastVpH = null;
+			st.lastVpTop = null;
+			st.linesEl.style.removeProperty('transform');
+			this.clearLines(st);
+		}
+	}
+
+	render(view, st) {
+		const s = this.settings;
+		const sb = s.style === 'scrollbar';
+		const key = this._key;
+		const padCls = s.side === 'left' ? 'note-minimap-pad-left' : 'note-minimap-pad-right';
+		// Re-apply only if a setting changed, or something outside the plugin stripped our markup.
+		if (st.renderKey !== key || !st.el.isConnected || (!s.hideScrollbar && !st.host.classList.contains(padCls))) {
+			this.applyStyle(view, st);
+			st.renderKey = key;
+		}
+
+		// Fast rendering draws the minimap on one canvas; otherwise it is a div per bar.
+		const wantCanvas = !!s.fastRender && !sb;
+		if (!!st.canvas !== wantCanvas) {
+			this.clearLines(st);
+			if (wantCanvas) this.makeCanvas(st);
+			else this.dropCanvas(st);
+			st.text = null;
+			st.linesEl.style.removeProperty('transform');
+		}
+
+		if (s.hideScrollbar) {
+			// Hidden: nothing to draw. The bars are rebuilt on show if the note changed meanwhile.
+		} else if (sb) {
+			if (st.linesEl.firstChild) this.clearLines(st);
+		} else {
+			// Reading the whole note out of the editor is not free, and a refresh also runs for layout
+			// changes, pane switches and the like, so only do it when the text may have changed.
+			if (st.file !== view.file) {
+				st.file = view.file;
+				st.textDirty = true;
+			}
+			if (st.textDirty || st.text === null) {
+				st.textDirty = false;
+				const text = view.getViewData();
+				if (text !== st.text) {
+					st.text = text;
+					const res = classify(text, MAX_ROWS);
+					// Blank lines take no row of their own, so the picture is one unbroken column of bars with no gaps.
+					res.items = res.items.filter((it) => it.cls !== 'nm-blank');
+					if (wantCanvas) this.buildMap(st, res);
+					else this.buildLines(st, res);
+				}
+			}
+		}
+
+		this.ensureScroller(view, st);
+		if (st.scroller && st.ro && !st.roContent) this.observeContent(st, st.scroller);
+		this.updateViewport(st);
+	}
+
+	clearLines(st) {
+		st.linesEl.empty();
+		st.rows = [];
+		st.items = null;
+		st.tops = null;
+		st.mapDirty = true;
+		if (st.canvas) this.drawMap(st, st.el.clientHeight);
+	}
+
+	// ---- Fast rendering: the minimap on a single canvas ----------------------
+	// The normal minimap is one <div> per bar (up to 3000), and the browser has to style and lay out
+	// every one. Here the classified lines are kept in an array and only the bars that are in view
+	// are painted, so the cost no longer grows with the length of the note.
+
+	makeCanvas(st) {
+		if (st.canvas) return;
+		const cv = document.createElement('canvas');
+		cv.className = 'note-minimap-canvas';
+		st.clipEl.appendChild(cv);
+		st.canvas = cv;
+		st.ctx = cv.getContext('2d');
+		st.cvDirty = true;
+		st.mapDirty = true;
+		st.drawnTop = null;
+	}
+
+	dropCanvas(st) {
+		if (!st.canvas) return;
+		st.canvas.remove();
+		st.canvas = null;
+		st.ctx = null;
+		st.items = null;
+	}
+
+	// Keeps the classified lines and works out the strip height; drawMap paints from them.
+	buildMap(st, res) {
+		st.items = res.items;
+		st.tops = null; // where each line really sits in the note is read again on the next update
+		st.stripH = res.items.length * ROW;
+		st.mapDirty = true;
+	}
+
+	mapTextColor() {
+		if (!this._mapText) this._mapText = getComputedStyle(document.body).color || '#888888';
+		return this._mapText;
+	}
+
+	// The colours the note really uses, read from the live theme by styling throw-away elements the way the note
+	// styles its own (heading levels, bold, italic, links, tags, code, highlight ...). Cached until the theme changes.
+	mapPalette() {
+		if (this._pal) return this._pal;
+		const pal = {};
+		const cs = (el) => getComputedStyle(el);
+		const clear = (c) => !c || c === 'transparent' || /(,\s*0|\/\s*0%?)\s*\)$/.test(c);
+		const solid = (c) => {
+			const mt = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/.exec(c || '');
+			return mt ? 'rgb(' + mt[1] + ',' + mt[2] + ',' + mt[3] + ')' : c;
+		};
+		let root = null;
+		try {
+			root = document.body.createDiv({ cls: 'markdown-rendered markdown-preview-view nm-probe' });
+			root.style.cssText = 'position:fixed;left:-9999px;top:0;width:240px;visibility:hidden;pointer-events:none;';
+			const mk = (tag, cls) => root.createEl(tag, cls ? { cls } : {});
+			const col = (el) => cs(el).color;
+			const bodyCs = cs(document.body);
+			const sp = mk('span');
+			// A theme variable as a real colour, or the fallback when the theme does not define it.
+			const v = (name, fb) => {
+				if (!bodyCs.getPropertyValue(name).trim()) return fb;
+				sp.style.color = 'var(' + name + ')';
+				return col(sp);
+			};
+			pal.text = col(mk('p'));
+			for (let n = 1; n <= 6; n++) pal['h' + n] = col(mk('h' + n));
+			pal.b = col(mk('strong'));
+			pal.i = col(mk('em'));
+			const mark = mk('mark');
+			pal.hl = clear(cs(mark).backgroundColor) ? col(mark) : solid(cs(mark).backgroundColor);
+			pal.ic = col(mk('code'));
+			pal.wl = col(mk('a', 'internal-link'));
+			pal.ml = col(mk('a', 'external-link'));
+			pal.tag = col(mk('a', 'tag'));
+			pal.s = col(mk('del'));
+			pal.mt = pal.text;
+			pal.faint = v('--text-faint', pal.text);
+			pal.lm = v('--list-marker-color', v('--text-muted', pal.text));
+			pal.quote = col(mk('blockquote'));
+			pal.qb = v('--blockquote-border-color', v('--interactive-accent', pal.faint));
+			pal.hr = v('--hr-color', pal.faint);
+			pal.code = pal.ic;
+			const cb = v('--code-background', null);
+			pal.codeBg = cb && !clear(cb) ? cb : pal.faint;
+		} catch (e) {
+			// Anything the probe could not read falls back to the theme's text colour below.
+		} finally {
+			if (root) root.remove();
+		}
+		const base = pal.text || this.mapTextColor();
+		for (const k of ['text', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'b', 'i', 'hl', 'ic', 'wl', 'ml', 'tag', 's', 'mt', 'faint', 'lm', 'quote', 'qb', 'hr', 'code', 'codeBg']) {
+			if (!pal[k]) pal[k] = base;
+		}
+		this._pal = pal;
+		return pal;
+	}
+
+	// The colour of one callout type (info, tip, warning ...), as the theme sets it for that type.
+	calloutColor(type) {
+		if (!this._coCache) this._coCache = new Map();
+		let c = this._coCache.get(type);
+		if (c) return c;
+		let root = null;
+		try {
+			root = document.body.createDiv({ cls: 'markdown-rendered markdown-preview-view nm-probe' });
+			root.style.cssText = 'position:fixed;left:-9999px;top:0;width:240px;visibility:hidden;pointer-events:none;';
+			const el = root.createDiv({ cls: 'callout' });
+			el.setAttribute('data-callout', type);
+			const raw = getComputedStyle(el).getPropertyValue('--callout-color').trim();
+			c = raw ? (/^[\d.\s,]+$/.test(raw) ? 'rgb(' + raw + ')' : raw) : this.mapPalette().tag;
+		} catch (e) {
+			c = this.mapPalette().tag;
+		} finally {
+			if (root) root.remove();
+		}
+		this._coCache.set(type, c);
+		return c;
+	}
+
+	// The same colours for the one-div-per-bar minimap (Fast rendering off): the bars take them from variables on the strip.
+	applyPaletteVars(st) {
+		const pal = this.mapPalette();
+		for (const k of ['text', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'b', 'tag', 'faint', 'quote', 'hr', 'code']) st.el.style.setProperty('--nm-c-' + k, pal[k]);
+	}
+
+	// Where each line of the note really is. The strip used to give every line the same 3 px, so a callout, a block of
+	// maths or a wrapped paragraph threw the picture off the thumb; now every line is put at its true place in the note
+	// (the same scroll positions the thumb uses). tops[i] is in px of the note; lines that share a block (display maths,
+	// a collapsed properties block) share its top.
+	computeTops(st, sh) {
+		const t0 = performance.now();
+		const items = st.items;
+		const n = items.length;
+		const tops = new Float32Array(n);
+		let ok = false;
+		try {
+			const view = st.view;
+			if (view && st.boundMode === 'preview') {
+				const r = view.previewMode && view.previewMode.renderer;
+				const secs = r && r.sections;
+				if (Array.isArray(secs) && secs.length) {
+					// The same walk Obsidian uses to stack its sections: heights not measured yet are guessed.
+					const sTop = new Array(secs.length);
+					const sH = new Array(secs.length);
+					let acc = 0;
+					for (let i = 0; i < secs.length; i++) {
+						const sec = secs[i];
+						let h = sec.height;
+						if (!sec.computed && h === 0 && i > 0) h = acc / i;
+						if (!sec.shown) h = 0;
+						sTop[i] = acc;
+						sH[i] = h;
+						acc += h;
+					}
+					let p = 0;
+					for (let i = 0; i < n; i++) {
+						const ln = items[i].ln;
+						while (p < secs.length - 1 && secs[p].end && secs[p].end.line < ln) p++;
+						const sec = secs[p];
+						if (!sec || !sec.start || !(sH[p] > 0)) {
+							tops[i] = sTop[p] || 0;
+							continue;
+						}
+						const lines = Math.max(1, (sec.end ? sec.end.line : sec.start.line) - sec.start.line + 1);
+						const f = Math.min(1, Math.max(0, (ln - sec.start.line) / lines));
+						tops[i] = sTop[p] + f * sH[p];
+					}
+					ok = true;
+				}
+			} else if (view) {
+				const cm = view.editor && view.editor.cm;
+				if (cm && cm.state && typeof cm.lineBlockAt === 'function') {
+					const doc = cm.state.doc;
+					const pad = cm.documentPadding ? cm.documentPadding.top : 0;
+					let prevFrom = -1;
+					let prevTop = 0;
+					for (let i = 0; i < n; i++) {
+						const ln = items[i].ln;
+						if (ln + 1 > doc.lines) {
+							tops[i] = prevTop;
+							continue;
+						}
+						const blk = cm.lineBlockAt(doc.line(ln + 1).from);
+						if (blk.from === prevFrom) {
+							tops[i] = prevTop;
+							continue;
+						}
+						prevFrom = blk.from;
+						prevTop = blk.top + pad;
+						tops[i] = prevTop;
+					}
+					ok = true;
+				}
+			}
+		} catch (e) {
+			ok = false;
+		}
+		if (!ok) {
+			// No layout to read (or it failed): every line gets an equal share of the note, as before.
+			const each = Math.max(1, sh) / Math.max(1, n);
+			for (let i = 0; i < n; i++) tops[i] = i * each;
+		}
+		st.tops = tops;
+		st.topsSh = sh;
+		st.topsAt = performance.now();
+		st.topsMs = st.topsAt - t0; // what the next re-read is spaced by (see ensureTops)
+	}
+
+	// Brings the table of real line positions up to date. The editor corrects its guess of the note's height as it
+	// draws, so it is read again when the height has moved; how soon it may be read again depends on what the last read
+	// cost (eight times that, between 33 and 200 ms), so a cheap read keeps up and a costly one is spaced out.
+	ensureTops(st, sh) {
+		const items = st.items;
+		if (!items || !items.length) return false;
+		if (!st.tops || st.tops.length !== items.length || (Math.abs(sh - st.topsSh) > 2 && performance.now() - st.topsAt > Math.min(200, Math.max(33, (st.topsMs || 0) * 8)))) this.computeTops(st, sh);
+		return true;
+	}
+
+	// Where a height in the note falls among the rows of the minimap, as a fractional row. The rows are an even column
+	// (no gaps), the note is not, so between two lines the position is shared out in proportion: the thumb always sits
+	// over exactly the rows that are on screen, and a touch on a row goes to exactly where that line is.
+	rowAtY(st, y, sh) {
+		const n = st.items ? st.items.length : 0;
+		if (!n) return 0;
+		const tops = st.tops;
+		if (!tops || tops.length !== n) return Math.max(0, Math.min(n, (y / Math.max(1, sh)) * n));
+		if (y <= tops[0]) return 0;
+		if (y >= sh) return n;
+		let lo = 0;
+		let hi = n - 1; // last row whose top is at or above y
+		while (lo < hi) {
+			const mid = (lo + hi + 1) >> 1;
+			if (tops[mid] <= y) lo = mid;
+			else hi = mid - 1;
+		}
+		const next = lo + 1 < n ? tops[lo + 1] : sh;
+		const span = next - tops[lo];
+		return span > 0 ? lo + Math.min(1, (y - tops[lo]) / span) : lo;
+	}
+
+	yAtRow(st, row, sh) {
+		const n = st.items ? st.items.length : 0;
+		if (!n) return 0;
+		const tops = st.tops;
+		if (!tops || tops.length !== n) return (Math.max(0, Math.min(n, row)) / n) * sh;
+		if (row <= 0) return tops[0];
+		if (row >= n) return sh;
+		const i = Math.floor(row);
+		const next = i + 1 < n ? tops[i + 1] : sh;
+		return tops[i] + (row - i) * (next - tops[i]);
+	}
+
+	// Paints the bars that fall inside the strip, laid out exactly as in 4.6.2: one bar per source line, each ROW px
+	// below the one before, so the picture is an even column with no gaps from the note's own spacing (heading margins,
+	// wrapped paragraphs, tall blocks). The thumb uses the same rows (stripH = lines * ROW), so they stay in step.
+	// Skipped when nothing moved since the last paint.
+	drawMap(st, mapH) {
+		const cv = st.canvas;
+		if (!cv || !st.ctx) return;
+		const top = Math.round(st.stripTop || 0);
+		if (!st.mapDirty && !st.cvDirty && st.drawnTop === top && st.drawnH === mapH) return;
+
+		if (st.cvDirty || st.drawnH !== mapH) {
+			st.cvW = st.el.clientWidth;
+			const dpr = window.devicePixelRatio || 1;
+			const pw = Math.max(1, Math.round(st.cvW * dpr));
+			const ph = Math.max(1, Math.round(mapH * dpr));
+			if (cv.width !== pw) cv.width = pw;
+			if (cv.height !== ph) cv.height = ph;
+			st.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+			st.cvDirty = false;
+		}
+		st.mapDirty = false;
+		st.drawnTop = top;
+		st.drawnH = mapH;
+
+		const ctx = st.ctx;
+		const w = st.cvW;
+		ctx.clearRect(0, 0, w, mapH);
+		const items = st.items;
+		if (!items || !items.length) return;
+
+		const pal = this.mapPalette();
+		// Only rows whose bar overlaps the visible strip (same range as 4.6.2).
+		const first = Math.max(0, Math.floor((-top - LINE_H) / ROW) + 1);
+		const last = Math.min(items.length - 1, Math.ceil((mapH - top) / ROW) - 1);
+		// The picture keeps a little air from the panel's sides and fades out toward its top and bottom ends, so the
+		// rounded corners are never covered by square bars.
+		const PAD = 5;
+		const wi = Math.max(4, w - 2 * PAD);
+		const EDGE = 14;
+		const fade = (yy) => {
+			const e = Math.min(yy, mapH - yy - LINE_H) / EDGE;
+			return e >= 1 ? 1 : e <= 0 ? 0 : e * e * (3 - 2 * e);
+		};
+		// Fill colour and alpha are only written when they differ from the last write (a write is a parse or state change).
+		let curA = -1;
+		let curF = null;
+		const setA = (v) => {
+			if (v !== curA) {
+				curA = v;
+				ctx.globalAlpha = v;
+			}
+		};
+		const setF = (v) => {
+			if (v !== curF) {
+				curF = v;
+				ctx.fillStyle = v;
+			}
+		};
+		for (let r = first; r <= last; r++) {
+			const it = items[r];
+			if (!it || it.cls === 'nm-blank') continue;
+			const cls = it.cls;
+			const y = top + r * ROW;
+			const fy = fade(y);
+			if (fy <= 0) continue;
+			const ind = it.indent ? Math.min(it.indent * 2, 16) : 0;
+			const left = PAD + ind;
+			const pct = cls === 'nm-hr' ? 100 : Math.min(100, Math.max(8, (it.len / 80) * 100));
+			const full = (wi * pct) / 100;
+			let base = pal.text;
+			let alpha = 0.7; // plain words are a little softer, so headings and coloured words stand out
+			const c3 = cls.charCodeAt(3);
+			const c4 = cls.charCodeAt(4);
+			if (c3 === 104 && c4 >= 49 && c4 <= 54) {
+				base = pal[H_KEYS[c4 - 48]];
+				alpha = 1;
+			} else if (cls === 'nm-code') {
+				setA(0.55 * fy);
+				setF(pal.codeBg);
+				ctx.fillRect(2, y - GAP / 2, w - 4, ROW);
+				base = pal.code;
+				alpha = 0.9;
+			} else if (cls === 'nm-callout-title' || cls === 'nm-callout') {
+				const cc = this.calloutColor(it.co || 'note');
+				setF(cc);
+				setA(0.18 * fy);
+				ctx.fillRect(2, y - GAP / 2, w - 4, ROW);
+				setA(fy);
+				ctx.fillRect(2, y - GAP / 2, 2, ROW);
+				if (cls === 'nm-callout-title') {
+					base = cc;
+					alpha = 1;
+				}
+			} else if (cls === 'nm-quote') {
+				setA(fy);
+				setF(pal.qb);
+				ctx.fillRect(2, y - GAP / 2, 2, ROW);
+				base = pal.quote;
+				alpha = 0.85;
+			} else if (cls === 'nm-hr') {
+				base = pal.hr;
+				alpha = 1;
+			} else if (cls === 'nm-frontmatter') {
+				base = pal.faint;
+				alpha = 0.85;
+			}
+			setA(alpha * fy);
+			setF(base);
+			ctx.fillRect(left, y, full, LINE_H);
+			const runs = it.runs;
+			if (!runs) continue;
+			const cpr = Math.max(1, it.len);
+			setA(fy);
+			for (let q = 0; q < runs.length; q += 3) {
+				const a = runs[q];
+				const b = Math.min(runs[q + 1], cpr);
+				if (b <= a) continue;
+				const x = left + full * (a / cpr);
+				const rw = Math.max(1, full * ((b - a) / cpr));
+				ctx.clearRect(x, y, rw, LINE_H);
+				setF(pal[runs[q + 2]] || pal.text);
+				ctx.fillRect(x, y, rw, LINE_H);
+			}
+		}
+		ctx.globalAlpha = 1;
+	}
+
+	// Rows are kept between edits and only the ones whose look changed are touched, so typing in a
+	// long note updates a handful of nodes instead of tearing down and recreating thousands.
+	buildLines(st, res) {
+		const items = res.items;
+		st.items = items; // kept so the thumb and touches can use the lines' real places
+		st.tops = null;
+		const rows = st.rows;
+		const frag = document.createDocumentFragment();
+		let row = 0;
+
+		for (; row < items.length; row++) {
+			const it = items[row];
+			const cur = rows[row];
+			if (it.cls === 'nm-blank') {
+				if (cur) {
+					cur.el.remove();
+					rows[row] = null;
+				}
+				continue;
+			}
+			const pct = Math.min(100, Math.max(8, (it.len / 80) * 100));
+			const left = it.indent ? Math.min(it.indent * 2, 16) : 0;
+			const sig = it.cls + '|' + pct + '|' + left;
+			if (cur) {
+				if (cur.sig === sig) continue;
+				cur.el.className = 'note-minimap-line ' + it.cls;
+				cur.el.style.setProperty('--nm-line-width', pct + '%');
+				cur.el.style.left = left ? left + 'px' : '';
+				cur.sig = sig;
+				continue;
+			}
+			const d = document.createElement('div');
+			d.className = 'note-minimap-line ' + it.cls;
+			d.style.cssText =
+				'--nm-line-top:' + row * ROW + 'px;--nm-line-width:' + pct + '%' + (left ? ';left:' + left + 'px' : '');
+			frag.appendChild(d);
+			rows[row] = { el: d, sig };
+		}
+
+		// The note got shorter: drop the rows past the end.
+		for (let r = row; r < rows.length; r++) if (rows[r]) rows[r].el.remove();
+		rows.length = row;
+
+		st.linesEl.appendChild(frag);
+		st.stripH = items.length * ROW;
+		st.linesEl.style.setProperty('--nm-strip-height', st.stripH + 'px');
+		// Every bar has the same height, so it is set once on the container and inherited.
+		st.linesEl.style.setProperty('--nm-line-height', LINE_H + 'px');
+	}
+
+	// Native scrolling (finger on the note, wheel, keyboard) can fire faster than the screen
+	// refreshes. Redraw the thumb once per frame; the engine already redraws every frame itself.
+	queueViewport(st) {
+		if (st.vpQueued || st.running || this.settings.hideScrollbar) return;
+		st.vpQueued = true;
+		requestAnimationFrame(() => {
+			st.vpQueued = false;
+			if (!st.dead && !st.running) this.updateViewport(st);
+		});
+	}
+
+	// Writes the thumb's size and position, skipping whatever has not changed since the last write.
+	// ---- Page bubble ----
+	// A small circle pops out beside the thumb while the note scrolls and says which page you are on. Pages are
+	// counted in the note's own text, never in screen heights, so turning the phone or unfolding it cannot change
+	// them: every source line counts as its length (at least PAGE_MIN, so blank and short lines still take their
+	// place), and one page is `pageLen` of that. The page you are on is the one holding the line at the top of the
+	// screen; the editor and the reading view are each asked for that line in their own way (Obsidian's reading view
+	// keeps the first and last line of every section, the editor can say which line sits at a given height).
+	// What the cached line-weight table belongs to: the note's text itself (a string in the reading view, the editor's
+	// immutable document in the editor). Null when there is nothing to count yet.
+	pageKey(view, mode) {
+		if (mode === 'preview') return typeof view.data === 'string' ? view.data : '';
+		const cm = view.editor && view.editor.cm;
+		if (!cm || !cm.state) return null;
+		return cm.state.doc;
+	}
+
+	// Same numbers as always (cum[i] = the weight of every line before line i); they are just written into a table of
+	// the right size from the start instead of a list that grows line by line.
+	pageModel(st, view, mode) {
+		const key = this.pageKey(view, mode);
+		if (key === null) return null;
+		const m = st.pm;
+		if (m && m.key === key && m.mode === mode) return m.cum;
+		let cum;
+		if (mode === 'preview') {
+			const n = key.length;
+			// One entry per line: a note with k line breaks has k + 1 lines (the empty one after a last break counts).
+			let breaks = 0;
+			for (let b = key.indexOf('\n'); b >= 0; b = key.indexOf('\n', b + 1)) breaks++;
+			cum = new Float64Array(breaks + 2);
+			let k = 0;
+			let i = 0;
+			while (i <= n) {
+				let j = key.indexOf('\n', i);
+				if (j < 0) j = n;
+				const w = j - i + 1;
+				cum[k + 1] = cum[k] + (w > PAGE_MIN ? w : PAGE_MIN);
+				k++;
+				i = j + 1;
+			}
+		} else {
+			const doc = key;
+			cum = new Float64Array(doc.lines + 1);
+			let k = 0;
+			if (typeof doc.iterLines === 'function') {
+				for (const ln of doc.iterLines()) {
+					const w = ln.length + 1;
+					cum[k + 1] = cum[k] + (w > PAGE_MIN ? w : PAGE_MIN);
+					k++;
+				}
+			} else {
+				for (let i = 1; i <= doc.lines; i++) {
+					const w = doc.line(i).length + 1;
+					cum[k + 1] = cum[k] + (w > PAGE_MIN ? w : PAGE_MIN);
+					k++;
+				}
+			}
+			if (k !== doc.lines) cum = cum.slice(0, k + 1);
+		}
+		st.pm = { key, mode, cum };
+		return cum;
+	}
+
+	// Builds the table while the app is idle, so the first scroll after opening or editing a note does not have to.
+	// It only fills the same cache pageModel fills; if it has not run yet, pageModel builds it on the spot as before.
+	pageWarm(st) {
+		if (st.pwTimer || st.dead) return;
+		const run = () => {
+			st.pwTimer = null;
+			if (st.dead || !st.view || !st.scroller) return;
+			try {
+				this.pageModel(st, st.view, st.boundMode === 'preview' ? 'preview' : 'source');
+			} catch (err) {
+				/* it will be built when it is first needed */
+			}
+		};
+		st.pwTimer = typeof window.requestIdleCallback === 'function' ? window.requestIdleCallback(run, { timeout: 1500 }) : window.setTimeout(run, 250);
+	}
+
+	// Is the cached table out of date for the note as it is now? (Cheap: compares the cache key only.)
+	pageStale(st) {
+		const view = st.view;
+		if (!view || !st.scroller) return false;
+		const mode = st.boundMode === 'preview' ? 'preview' : 'source';
+		const key = this.pageKey(view, mode);
+		if (key === null) return false;
+		const m = st.pm;
+		return !(m && m.key === key && m.mode === mode);
+	}
+
+	// The source line (a fraction, in the reading view) at the top of the screen.
+	pageTopLine(st, view, mode, sc, scrollTop) {
+		const y = scrollTop === undefined ? sc.scrollTop : scrollTop; // read once by the caller when it already has it
+		if (mode === 'preview') {
+			const r = view.previewMode && view.previewMode.renderer;
+			const secs = r && r.sections;
+			if (!Array.isArray(secs) || !secs.length) return 0;
+			// Same walk Obsidian uses to place its sections (getSectionTop): heights not measured yet are guessed.
+			let acc = 0;
+			let best = null;
+			let bestTop = 0;
+			for (let i = 0; i < secs.length; i++) {
+				const sec = secs[i];
+				if (acc > y) break;
+				best = sec;
+				bestTop = acc;
+				let h = sec.height;
+				if (!sec.computed && h === 0 && i > 0) h = acc / i;
+				if (!sec.shown) h = 0;
+				acc += h;
+			}
+			if (!best || !best.start) return 0;
+			const f = best.height > 0 ? Math.min(1, Math.max(0, (y - bestTop) / best.height)) : 0;
+			return best.start.line + f * Math.max(0, (best.lines || 0) - 1);
+		}
+		const cm = view.editor && view.editor.cm;
+		const pad = cm.documentPadding ? cm.documentPadding.top : 0;
+		const blk = cm.lineBlockAtHeight(Math.max(0, y - pad));
+		return cm.state.doc.lineAt(blk.from).number - 1;
+	}
+
+	pageInfo(st) {
+		// The page bubble, the buzz and the first show all ask in the same tick, about the same scroll position:
+		// work it out once (pageTick clears this at the start of every tick).
+		if (st.piM) return st.piM.info;
+		const info = this.pageInfoCalc(st);
+		st.piM = { info };
+		return info;
+	}
+
+	pageInfoCalc(st) {
+		try {
+			const view = st.view;
+			const sc = st.scroller;
+			if (!view || !sc) return null;
+			const mode = st.boundMode === 'preview' ? 'preview' : 'source';
+			const cum = this.pageModel(st, view, mode);
+			if (!cum || cum.length < 2) return null;
+			const lines = cum.length - 1;
+			// The three layout reads together, once (they were read separately, the scroll position twice over).
+			const top = sc.scrollTop;
+			const atEnd = top + sc.clientHeight >= sc.scrollHeight - 2;
+			const line = Math.max(0, Math.min(lines - 1, Math.floor(this.pageTopLine(st, view, mode, sc, top))));
+			const total0 = cum[lines];
+			const per = Math.max(300, this.settings.pageLen || 1800);
+			const total = Math.max(1, Math.ceil(total0 / per));
+			let page = Math.floor(cum[line] / per) + 1;
+			if (atEnd) page = total; // the very end is the last page
+			const info = { page: Math.max(1, Math.min(total, page)), total };
+			return info;
+		} catch (err) {
+			return null;
+		}
+	}
+
+	// Called every time the thumb is placed. A change of position of more than a pixel or two is a scroll.
+	pageTick(st, vpTop, vpH) {
+		const bub = this.settings.pageBubble;
+		const hap = this.settings.pageHaptics && CAN_BUZZ && Platform.isMobile;
+		if ((!bub && !hap) || st.dead || this.settings.hideScrollbar) return;
+		const y = st.pageY;
+		if (y === undefined) return;
+		const now = performance.now();
+		st.piM = null;
+		const file = st.view && st.view.file;
+		if (st.pageFile !== file) {
+			// Another note: no bubble for the jump back to where it was left.
+			st.pageFile = file;
+			st.pageSeen = y;
+			st.pageQuiet = now + 900;
+			this.pageWarm(st);
+			return;
+		}
+		if (st.pageSeen === undefined) {
+			st.pageSeen = y;
+			return;
+		}
+		if (Math.abs(y - st.pageSeen) >= 2) {
+			st.pageSeen = y;
+			if (!st.noScroll && now > (st.pageQuiet || 0) && now > (this._pageQuiet || 0)) {
+				const rested = now - (st.pageLastMove || 0) > 600;
+				st.pageLastMove = now;
+				if (bub) {
+					if (st.pageFading) this.pageKeep(st);
+					else if (!st.pageOn) this.pageShow(st, vpTop, vpH);
+				}
+				if (hap) this.pageBuzz(st, now, rested);
+			}
+		} else if (now - (st.pwCheck || 0) > 250) {
+			// Not scrolling: if the note's text changed since the table was built, rebuild it in idle time.
+			st.pwCheck = now;
+			if (this.pageStale(st)) this.pageWarm(st);
+		}
+		if (bub && st.pageOn) this.pageMove(st, vpTop, vpH, now, false);
+	}
+
+	// A short buzz each time the scroll crosses into another page. After a pause the first move only notes where you are,
+	// so starting to scroll never buzzes by itself.
+	pageBuzz(st, now, rested) {
+		if (rested) st.hapPage = null;
+		if (now - (st.hapT || 0) < 70) return;
+		st.hapT = now;
+		const info = this.pageInfo(st);
+		if (!info) return;
+		const key = 'n' + info.page;
+		const prev = st.hapPage;
+		if (typeof prev === 'string' && prev !== key) {
+			try {
+				navigator.vibrate(12);
+			} catch (e) {
+				/* not supported here */
+			}
+		}
+		st.hapPage = key;
+	}
+
+	pageShow(st, vpTop, vpH) {
+		const info = this.pageInfo(st);
+		if (!info) return;
+		if (st.pageClearTimer) clearTimeout(st.pageClearTimer);
+		st.pageClearTimer = null;
+		this.pageDropAnim(st);
+		if (!st.pageEl) {
+			const el = st.host.createDiv({ cls: 'nm-page' });
+			const b = el.createDiv({ cls: 'nm-page-b' });
+			st.pageB = b;
+			st.pageNum = b.createSpan({ cls: 'nm-page-n' });
+			st.pageOf = b.createSpan({ cls: 'nm-page-of' });
+			st.pageEl = el;
+		}
+		// Where it sits: beside the thumb, on the side the bar is on. Three layout reads on the very frame the note starts
+		// to move were a visible hitch, so they are kept until the strip or its host changes size or style.
+		let geo = st.pageGeo;
+		if (!geo) {
+			const hr0 = st.host.getBoundingClientRect();
+			const tr0 = st.vpEl.getBoundingClientRect();
+			const sr0 = st.el.getBoundingClientRect();
+			geo = st.pageGeo = {
+				hr: { top: hr0.top, left: hr0.left, right: hr0.right, height: hr0.height },
+				tr: { left: tr0.left, right: tr0.right },
+				sr: { top: sr0.top },
+			};
+		}
+		const hr = geo.hr;
+		const tr = geo.tr;
+		const sr = geo.sr;
+		const right = !st.el.hasClass('note-minimap-left');
+		const size = 38; // height of the bubble
+		const mini = !st.el.hasClass('nm-scrollbar');
+		st.pageEl.toggleClass('nm-page-rect', mini); // minimap: a rounded rectangle; scrollbar: stays a pill
+		const e = st.pageEl.style;
+		if (mini) {
+			// The minimap's band lifts toward the note and swells while you drag it (see the dragging rules in the
+			// styles), and its rim and glow sit outside that. The bubble is put clear of all of it from the start,
+			// measured from the strip's layout place (which the lift does not move), so it never touches the band
+			// whether you drag or just scroll. 8 px of air is left beyond the rim.
+			const reserve = 8 + 4 + 3 + 8;
+			if (right) {
+				e.left = 'auto';
+				e.right = Math.round(st.host.clientWidth - st.el.offsetLeft + reserve) + 'px';
+			} else {
+				e.right = 'auto';
+				e.left = Math.round(st.el.offsetLeft + st.el.offsetWidth + reserve) + 'px';
+			}
+		} else {
+			const gap = 10;
+			if (right) {
+				e.left = 'auto';
+				e.right = Math.round(hr.right - tr.left + gap) + 'px';
+			} else {
+				e.right = 'auto';
+				e.left = Math.round(tr.right - hr.left + gap) + 'px';
+			}
+		}
+		e.setProperty('--nm-page-from', (right ? 1 : -1) * 30 + 'px'); // it starts at the bar and grows out of it
+		e.setProperty('--nm-page-origin', right ? 'right center' : 'left center');
+		e.setProperty('--nm-page-idle-op', st.el.style.getPropertyValue('--nm-thumb-opacity') || '0.75');
+		const bg = st.el.style.getPropertyValue('--nm-thumb-color') || 'var(--text-accent)';
+		let fg = 'var(--text-on-accent)';
+		if (/^#[0-9a-f]{6}$/i.test(bg)) {
+			const n = parseInt(bg.slice(1), 16);
+			fg = 0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255) > 150 ? '#000' : '#fff';
+		}
+		e.setProperty('--nm-page-bg', bg);
+		e.setProperty('--nm-page-fg', fg);
+		st.pageOff = sr.top - hr.top;
+		st.pageHostH = hr.height;
+		st.pageSize = size;
+		st.pageTxt = null;
+		st.pageSub = null;
+		st.pageY0 = null;
+		this.pageSet(st, info, false);
+		this.pageMove(st, vpTop, vpH, performance.now(), true);
+		void st.pageEl.offsetWidth; // so the pop starts from its resting place
+		st.pageEl.addClass('nm-page-on');
+		st.pageOn = true;
+		this.unfoldGroove(st);
+		this.pageArm(st, NM_QUIET);
+	}
+
+	// Checks that the note has stopped, then hides the circle. Stays while a finger is on the bar or an arrow is held.
+	pageArm(st, ms) {
+		if (st.pageTimer) clearTimeout(st.pageTimer);
+		st.pageTimer = window.setTimeout(() => {
+			st.pageTimer = null;
+			if (!st.pageOn || st.dead || st.pageFading) return;
+			const idle = performance.now() - st.pageLastMove;
+			if (st.dragging || st.hold || st.cruise || st.touching || idle < NM_QUIET) this.pageArm(st, Math.max(30, NM_QUIET - idle));
+			else this.pageHide(st);
+		}, ms);
+	}
+
+	pageDropAnim(st) {
+		if (st.pageAnim) {
+			st.pageAnim.onfinish = null;
+			st.pageAnim.cancel();
+			st.pageAnim = null;
+		}
+	}
+
+	// How much of the circle is there right now (it may be part-way through coming or going).
+	pageNow(st) {
+		try {
+			const cs = getComputedStyle(st.pageB);
+			const o = parseFloat(cs.opacity);
+			const sc = parseFloat(cs.scale);
+			return { o: isFinite(o) ? o : 1, sc: isFinite(sc) ? sc : 1 };
+		} catch (e) {
+			return { o: 1, sc: 1 };
+		}
+	}
+
+	// Going is one continuous motion: it begins the moment the note has been still for NM_QUIET, and the circle
+	// shrinks into the bar's edge while it fades, on a single curve. The bar's track fades on exactly the same clock.
+	pageHide(st) {
+		if (!st.pageOn || st.pageFading || !st.pageEl) return;
+		st.pageFading = true;
+		this.foldGroove(st);
+		const b = st.pageB;
+		const end = () => {
+			st.pageFading = false;
+			st.pageOn = false;
+			this.pageDropAnim(st);
+			if (st.pageEl) st.pageEl.removeClass('nm-page-on');
+		};
+		if (!b || !b.animate) return end();
+		const from = this.pageNow(st);
+		this.pageDropAnim(st);
+		const a = b.animate([{ opacity: from.o, scale: from.sc }, { opacity: 0, scale: 0 }], {
+			duration: this.reducedMotion() ? 1 : NM_HIDE_MS,
+			easing: NM_EASE,
+			fill: 'forwards',
+		});
+		st.pageAnim = a;
+		a.onfinish = () => {
+			if (st.pageAnim === a) end();
+		};
+	}
+
+	// The note moved again while the circle was going: it turns around from wherever it has got to (no jump back to
+	// full), and the countdown starts over.
+	pageKeep(st) {
+		if (!st.pageFading) return;
+		st.pageFading = false;
+		this.unfoldGroove(st);
+		const b = st.pageB;
+		if (b && b.animate) {
+			const from = this.pageNow(st);
+			this.pageDropAnim(st);
+			const a = b.animate([{ opacity: from.o, scale: from.sc }, { opacity: 1, scale: 1 }], {
+				duration: this.reducedMotion() ? 1 : NM_SHOW_MS,
+				easing: NM_EASE_OUT,
+			});
+			st.pageAnim = a;
+			a.onfinish = () => {
+				if (st.pageAnim === a) this.pageDropAnim(st);
+			};
+		} else this.pageDropAnim(st);
+		this.pageArm(st, NM_QUIET);
+	}
+
+	pageMove(st, vpTop, vpH, now, fresh) {
+		if (!fresh && now - (st.pageCalcT || 0) > 70) {
+			st.pageCalcT = now;
+			const info = this.pageInfo(st);
+			if (info) this.pageSet(st, info, true);
+		}
+		const room = Math.max(0, (st.pageHostH || 0) - st.pageSize - 4);
+		// Rounded to a whole device pixel, not a whole CSS pixel: on a 2.75x screen a CSS-pixel step is nearly 3 pixels
+		// and the bubble visibly stair-steps while the thumb (which is not rounded) glides.
+		const dpr = window.devicePixelRatio || 1;
+		const y = Math.round(Math.max(0, Math.min(room, st.pageOff + vpTop + vpH / 2 - st.pageSize / 2)) * dpr) / dpr;
+		if (st.pageY0 !== y) {
+			st.pageY0 = y;
+			st.pageEl.style.transform = 'translate3d(0,' + y + 'px,0)';
+		}
+	}
+
+	// One reused media query (its .matches is always live) instead of a new one on every call.
+	reducedMotion() {
+		if (this._rmq === undefined) this._rmq = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+		return !!(this._rmq && this._rmq.matches);
+	}
+
+	pageSet(st, info, animate) {
+		const t = String(info.page);
+		const sub = 'of ' + info.total;
+		const changed = st.pageTxt !== t;
+		if (changed) {
+			st.pageTxt = t;
+			st.pageNum.textContent = t;
+		}
+		if (st.pageSub !== sub) {
+			st.pageSub = sub;
+			st.pageOf.textContent = sub;
+			st.pageOf.style.display = sub ? '' : 'none';
+		}
+		if (animate && changed && st.pageNum.animate && !this.reducedMotion()) {
+			st.pageNum.animate([{ transform: 'scale(1.22)' }, { transform: 'scale(1)' }], { duration: 130, easing: 'ease-out' });
+		}
+	}
+
+	placeThumb(st, vpTop, vpH) {
+		const v = st.vpEl.style;
+		if (st.lastVpH !== vpH) {
+			st.lastVpH = vpH;
+			v.top = '0px';
+			v.height = vpH + 'px';
+		}
+		if (st.lastVpTop !== vpTop) {
+			st.lastVpTop = vpTop;
+			v.transform = 'translate3d(0,' + vpTop + 'px,0)';
+		}
+		this.pageTick(st, vpTop, vpH);
+	}
+
+	wakeMap(st) {
+		if (!st.awake) {
+			st.awake = true;
+			st.el.addClass('nm-awake');
+			this.unfoldGroove(st);
+		} else this.unfoldGroove(st); // the bubble may have started the fade; any movement turns it back
+		// This runs on every frame the note moves. Instead of cancelling and creating a timer each time, one timer is
+		// kept and the moment to settle is remembered; when the timer fires early (the note moved since), it waits
+		// again for what is left. The note settles 1.8 s after the last movement, as before.
+		// The scrollbar's track settles on the page bubble's clock (NM_QUIET of stillness, no longer wait). The minimap
+		// panel keeps its slower 1.8 s.
+		const quiet = this.settings.style === 'scrollbar' ? NM_QUIET : 1800;
+		st.sleepAt = performance.now() + quiet;
+		if (st.sleepT) return;
+		const arm = (ms) => {
+			st.sleepT = window.setTimeout(() => {
+				st.sleepT = 0;
+				if (st.dead) return;
+				const left = st.sleepAt - performance.now();
+				if (left > 4) return arm(left);
+				// Like the bubble, it stays while a finger is on the bar or an arrow is held.
+				if (st.dragging || st.hold || st.cruise) return arm(250);
+				st.awake = false;
+				st.el.removeClass('nm-awake');
+				this.foldGroove(st);
+			}, ms);
+		};
+		arm(quiet);
+	}
+
+	dropGroove(st) {
+		const g = st.groove;
+		if (!g || !g.anims) return;
+		for (const a of g.anims) a.cancel();
+		g.anims = null;
+	}
+
+	// Quiet: the groove (the track behind the thumb) simply fades out where it stands; it no longer shrinks onto the
+	// thumb. The thumb and the arrows stay.
+	foldGroove(st) {
+		const g = st.groove;
+		if (!g || g.folded || !g.root.animate || !st.el.hasClass('nm-scrollbar')) return;
+		if (this.settings.trackIdle === 'stay') return; // the track is meant to stay when the bar is idle
+		g.folded = true;
+		const from = this.grooveOpacity(g);
+		this.dropGroove(st);
+		g.anims = [g.root.animate([{ opacity: from }, { opacity: 0 }], { duration: this.reducedMotion() ? 1 : NM_HIDE_MS, easing: NM_EASE, fill: 'forwards' })];
+	}
+
+	// Waking: it fades back in on the bubble's coming time, starting from however visible it still is (so a fade
+	// that is part-way turns around smoothly instead of jumping).
+	unfoldGroove(st) {
+		const g = st.groove;
+		if (!g || !g.folded || !g.root.animate) return;
+		g.folded = false;
+		const from = this.grooveOpacity(g);
+		this.dropGroove(st);
+		const a = g.root.animate([{ opacity: from }, { opacity: 1 }], { duration: this.reducedMotion() ? 1 : NM_SHOW_MS, easing: NM_EASE_OUT });
+		const list = [a];
+		g.anims = list;
+		a.onfinish = () => {
+			if (g.anims === list) this.dropGroove(st);
+		};
+	}
+
+	grooveOpacity(g) {
+		try {
+			const v = parseFloat(getComputedStyle(g.root).opacity);
+			return isFinite(v) ? v : 1;
+		} catch (e) {
+			return 1;
+		}
+	}
+
+	// ----- clearing Obsidian's Find bar --------------------------------------------------------------------------
+	// Find (Menu > Find..., or the search button when Search button opens Find is on) opens a bar at the top of the note, in
+	// the same area the strip floats over, and pushes the text down. The strip is placed from the top of that area, so
+	// it ended up on top of the Find bar, with its arrow beside the close button. While Find is open the strip (arrows, thumb
+	// and page bubble with it) now starts just below the bar and is that much shorter; when Find closes it goes back.
+	// The bar is measured, not assumed, so it follows the bar's real height (the Replace row makes it taller) and works the
+	// same on any phone, tablet or desktop. Returns true when the offset changed.
+	syncFind(st) {
+		if (!st || st.dead || !st.el) return false;
+		let f = st.findEl;
+		if (!f || !f.isConnected) f = st.findEl = st.host.querySelector('.document-search-container');
+		let px = 0;
+		if (f && f.offsetHeight) {
+			const cur = st.findPx || 0;
+			const top = parseFloat(getComputedStyle(st.el).top); // where the strip sits now, with the offset already in it
+			if (Number.isFinite(top)) {
+				const bottom = f.getBoundingClientRect().bottom - st.host.getBoundingClientRect().top;
+				px = Math.max(0, Math.ceil(bottom + 8 - (top - cur)));
+			}
+		}
+		if (px === (st.findPx || 0)) return false;
+		st.findPx = px;
+		st.el.style.setProperty('--nm-find', px + 'px');
+		st.el.toggleClass('nm-find', px > 0);
+		// The strip's size changed: whatever was measured from it is read again, as after any resize.
+		st.mx = null;
+		st.rect = null;
+		st.cvDirty = true;
+		return true;
+	}
+
+	// Watches for the Find bar being added to or removed from the note (its direct parent is the note's editing or reading
+	// view, so only direct children are watched: typing in the note never wakes this up).
+	watchFind(st) {
+		if (!st.mo) {
+			st.mo = new MutationObserver(() => {
+				st.findEl = null;
+				this.watchFind(st);
+				if (this.syncFind(st) && !st.running) this.updateViewport(st);
+			});
+		}
+		for (const el of [st.host, ...Array.from(st.host.children)]) {
+			if (el !== st.el) st.mo.observe(el, { childList: true });
+		}
+	}
+
+	updateViewport(st, livePos) {
+		const sc = st.scroller;
+		const s = this.settings;
+		const sb = s.style === 'scrollbar';
+		if (!sc) {
+			st.vpEl.style.display = 'none';
+			return;
+		}
+		// A hidden strip is display:none; showing it again re-styles and redraws it (the style key
+		// includes hideScrollbar), so there is nothing to keep up to date meanwhile.
+		if (s.hideScrollbar) return;
+
+		const live = livePos !== undefined;
+		const mx = live ? this.readMetrics(st) : null;
+		const mapH = live ? mx.mapH : st.el.clientHeight;
+		if (sb) st.stripH = mapH;
+		if (!st.stripH) {
+			st.vpEl.style.display = 'none';
+			return;
+		}
+		st.vpEl.style.display = '';
+
+		const sh = live ? mx.sh : Math.max(1, sc.scrollHeight);
+		const ch = live ? mx.ch : sc.clientHeight;
+		const maxScroll = Math.max(1, sh - ch);
+		// The editor only knows the real height of lines it has drawn, so while a long note scrolls its total
+		// height is corrected again and again. Read straight, that makes the thumb's size and position twitch.
+		// While the engine runs, the height the thumb uses eases toward the real one over a few frames instead
+		// (about a tenth of a second); the note itself always uses the real numbers.
+		let shV = sh;
+		if (sb) {
+			const tNow = performance.now();
+			// Finger and fling scrolls (no engine running) have the same creeping height, so they get the same easing;
+			// before, only the plugin's own glides did, and a long note's thumb twitched under a thumb swipe.
+			const dtv = live ? st.dtLast || 1 / 60 : Math.min(0.1, (tNow - (st.shViewT || tNow)) / 1000) || 1 / 60;
+			st.shViewT = tNow;
+			if (st.shView && Math.abs(sh - st.shView) < Math.max(400, sh * 0.15)) {
+				// 0.2 per frame at 60 Hz is a time constant of about 75 ms; keep that at any refresh rate.
+				const k = 1 - Math.exp(-Math.min(0.05, dtv) / 0.075);
+				shV = st.shView + (sh - st.shView) * k;
+				if (Math.abs(sh - shV) < 0.5) shV = sh;
+			}
+			st.shView = shV;
+			// Not driven by the engine: keep asking for frames until the eased height has arrived.
+			if (!live && shV !== sh && !st.dead) this.queueViewport(st);
+		}
+		const maxView = Math.max(1, shV - ch);
+		// While you drag the thumb it stays glued to your finger; the note catches up.
+		const shown = sb && st.lead ? st.target : live ? livePos : sc.scrollTop;
+		st.pageY = shown;
+		// The minimap wakes while the note moves (fuller, brighter) and settles back to a calm resting look after.
+		{
+			const ry = Math.round(shown);
+			if (st.awakeY !== ry) {
+				st.awakeY = ry;
+				this.wakeMap(st);
+			}
+		}
+		const frac = Math.min(1, Math.max(0, shown / maxView));
+		const e = st.el.style;
+
+		if (sb) {
+			// Same maths as a native scrollbar thumb.
+			const a = s.showArrows ? s.arrowSize : 0;
+			const trackH = Math.max(1, mapH - 2 * a);
+			let vpH = Math.min(trackH, Math.max(44, (ch / shV) * trackH));
+			// Resizing the thumb means laying it out and redrawing it. While a long note scrolls, its height
+			// estimate creeps by fractions of a pixel on almost every frame; only follow changes you could see.
+			if (st.vpHq !== undefined && Math.abs(vpH - st.vpHq) < 1 / (window.devicePixelRatio || 1)) vpH = st.vpHq;
+			else st.vpHq = vpH;
+			const vpTop = a + frac * (trackH - vpH);
+			st.arrow = a;
+			st.trackH = trackH;
+			st.stripTop = 0;
+			st.vpH = vpH;
+			st.vpTop = vpTop;
+			const atTop = shown <= 1;
+			const atBottom = shown >= maxScroll - 1; // real height: this is about the note, not the thumb
+			if (atTop !== st.atTop) {
+				st.atTop = atTop;
+				st.el.toggleClass('nm-at-top', atTop);
+			}
+			if (atBottom !== st.atBottom) {
+				st.atBottom = atBottom;
+				st.el.toggleClass('nm-at-bottom', atBottom);
+			}
+			const noScroll = sh <= ch + 1;
+			if (noScroll !== st.noScroll) {
+				st.noScroll = noScroll;
+				st.el.toggleClass('nm-no-scroll', noScroll);
+			}
+			// Move the thumb with a GPU transform; it stays perfectly in step with the note.
+			this.placeThumb(st, vpTop, vpH);
+			return;
+		}
+
+		// The thumb covers the rows whose lines are on screen: the note's top and bottom edge of the screen are turned
+		// into rows through the lines' real places, so it is as accurate as the editor's own layout.
+		const nrows = st.items ? st.items.length : 0;
+		const yTop = live ? livePos : sc.scrollTop;
+		let r0;
+		let r1;
+		if (nrows && this.ensureTops(st, sh)) {
+			r0 = this.rowAtY(st, yTop, sh);
+			r1 = this.rowAtY(st, yTop + ch, sh);
+		} else {
+			r0 = (yTop / sh) * (st.stripH / ROW);
+			r1 = ((yTop + ch) / sh) * (st.stripH / ROW);
+		}
+		const overflow = Math.max(0, st.stripH - mapH);
+		const rowsAll = st.stripH / ROW;
+		// The strip slides so that the thumb is at the top when the note is, at the bottom when the note is, and
+		// stays in view in between.
+		const roomRows = Math.max(1e-6, rowsAll - (r1 - r0));
+		const fracRow = clamp01(r0 / roomRows);
+		st.stripTop = -fracRow * overflow;
+
+		// The band keeps one fixed height (the note's view only decides where its middle is), kept inside the strip.
+		const vpH = Math.max(4, Math.min(MAP_BAND_H, mapH, st.stripH));
+		const vpTop = Math.max(0, Math.min(mapH - vpH, ((r0 + r1) / 2) * ROW + st.stripTop - vpH / 2));
+		st.vpH = vpH;
+
+		// Custom properties set on the strip are inherited by every bar (up to 3000), so changing
+		// them each frame would restyle all of them. Transforms on the two moving parts do not.
+		if (st.canvas) this.drawMap(st, mapH);
+		else st.linesEl.style.transform = 'translate3d(0,' + st.stripTop + 'px,0)';
+		this.placeThumb(st, vpTop, vpH);
+		// The dimming overlays follow the band while the strip is dragged (they are slid by these two values, and fade
+		// out holding the last ones when the drag ends).
+		if (st.dragging) {
+			e.setProperty('--nm-fade-top', vpTop + 'px');
+			e.setProperty('--nm-fade-bot', vpTop + vpH + 'px');
+		}
+	}
+}
+
+// The pop-up that appears by itself the first time the plugin is used (and again from Settings > Screen refresh rate > Open setup):
+// step 1 asks for or measures the screen's refresh rate; step 2, below it in the same scrolling pop-up, asks whether to use the
+// full screen experience (Full Screen Guard) and lets the plugin find the space for the camera, with the slider to adjust it.
+// Opened from Settings > Measure it holds step 1 only.
+class RefreshRateModal extends Modal {
+	constructor(app, plugin, onDone, firstRun, full) {
+		super(app);
+		this.plugin = plugin;
+		this.onDone = onDone;
+		this.firstRun = !!firstRun; // true only for the pop-up that appears by itself the first time
+		this.full = !!full && Platform.isMobileApp; // both steps (the status bar belongs to the phone app, not to desktop)
+		this.stop = null;
+		this.timers = new Set();
+		this.step2 = null;
+	}
+
+	later(fn, ms) {
+		const t = window.setTimeout(() => {
+			this.timers.delete(t);
+			fn();
+		}, ms);
+		this.timers.add(t);
+		return t;
+	}
+
+	onOpen() {
+		const { contentEl } = this;
+		contentEl.empty();
+		contentEl.addClass('nm-hz-modal');
+		// Our own entrance and exit for the whole pop-up (see styles.css); the built-in one is switched off for it.
+		this.closing = false;
+		if (this.containerEl) this.containerEl.addClass('nm-hz-container');
+		if (this.modalEl) this.modalEl.addClass('nm-hz-box');
+		// With two steps the pop-up scrolls: step 1 is the first screen, step 2 is below it.
+		const s1 = this.full ? contentEl.createDiv({ cls: 'nm-setup-step nm-setup-step1' }) : contentEl;
+		contentEl.toggleClass('nm-setup', this.full);
+		if (this.full) {
+			s1.createEl('h2', { text: 'Set up My Note Minimap', cls: 'nm-setup-title' });
+			s1.createEl('p', { cls: 'nm-hz-note', text: 'Two quick steps. You can change everything later in the plugin settings.' });
+		}
+		s1.createEl('h3', { text: this.full ? 'Step 1 of 2: your screen refresh rate' : 'What is your screen refresh rate?' });
+		s1.createEl('p', {
+			text: 'Arrow scrolling is timed to your screen so every redraw moves the note by the same, whole number of pixels. Most phones are 60 Hz; many newer ones are 90 or 120 Hz. Pick yours, or let the plugin measure it.',
+		});
+		this.status = s1.createDiv({ cls: 'nm-hz-status' });
+		this.showCurrent();
+		this.pad = s1.createDiv({ cls: 'nm-hz-pad' });
+		this.pad.createDiv({ cls: 'nm-hz-hint', text: 'Measure: tap the button, then keep a finger moving on this box' });
+		this.dot = this.pad.createDiv({ cls: 'nm-hz-dot' });
+		this.result = this.pad.createDiv({ cls: 'nm-hz-result' });
+		this.progress = this.pad.createDiv({ cls: 'nm-hz-progress' });
+
+		const row = s1.createDiv({ cls: 'nm-hz-row' });
+		const measure = row.createEl('button', { text: 'Measure', cls: 'mod-cta' });
+		measure.addEventListener('click', () => this.measure(measure));
+		this.choices = new Map(); // refresh rate -> its button, so the current one can be marked
+		for (const hz of [60, 90, 120, 144]) {
+			const b = row.createEl('button', { text: hz + ' Hz' });
+			b.addEventListener('click', () => this.choose(hz));
+			this.choices.set(hz, b);
+		}
+		const auto = row.createEl('button', { text: 'Automatic' });
+		auto.addEventListener('click', () => this.choose(0));
+		this.choices.set(0, auto);
+		this.showCurrent();
+		s1.createEl('p', {
+			cls: 'nm-hz-note',
+			text: 'Not sure? Leave it on Automatic. You can change this any time under Settings → My Note Minimap → Screen refresh rate.',
+		});
+		if (this.full) {
+			const next = s1.createEl('button', { text: 'Next: full screen  ↓', cls: 'nm-setup-next' });
+			next.addEventListener('click', () => this.next());
+			this.step2 = contentEl.createDiv({ cls: 'nm-setup-step nm-setup-step2' });
+			this.buildFullScreen(this.step2);
+		}
+	}
+
+	// ----- step 2: the full screen experience ----------------------------------------------------------------------
+
+	// Scrolls the pop-up down to step 2.
+	next() {
+		if (!this.step2 || !this.step2.isConnected) return;
+		const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		this.step2.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+	}
+
+	buildFullScreen(box) {
+		const p = this.plugin;
+		box.createEl('h3', { text: 'Step 2 of 2: full screen experience' });
+		box.createEl('p', {
+			text: 'Do you want a full screen experience? Android\'s status bar is hidden, so notes use the whole screen, and the plugin keeps notes and Obsidian\'s bars clear of the camera cutout.',
+		});
+		new Setting(box)
+			.setName('Full screen experience')
+			.setDesc('Experimental. You can turn it off any time under Settings → My Note Minimap → Experimental → Full Screen Guard.')
+			.addToggle((t) =>
+				t.setValue(p.settings.fsgEnabled === true).onChange(async (v) => {
+					p.settings.fsgEnabled = v;
+					await p.saveSettings();
+					if (p.guard) p.guard.sync(); // started (or stopped) at once, not after the pause of the settings save
+					this.fullOpen(v);
+					this.showUsed();
+					if (v) this.detect(); // the space for the camera is found right away; the button below does it again
+				})
+			);
+		this.fsFold = box.createDiv({ cls: 'nm-setup-fold' });
+		this.fsFold.toggleClass('nm-setup-open', p.settings.fsgEnabled === true);
+		const inner = this.fsFold.createDiv({ cls: 'nm-setup-fold-inner' });
+		this.fsStatus = inner.createDiv({ cls: 'nm-hz-status' });
+		const row = inner.createDiv({ cls: 'nm-hz-row' });
+		this.detectBtn = row.createEl('button', { text: 'Detect automatically', cls: 'mod-cta' });
+		this.detectBtn.addEventListener('click', () => this.detect());
+		inner.createEl('p', {
+			cls: 'nm-hz-note',
+			text: 'Finds the space the status bar and camera take, on any phone. The status bar flashes for a moment while it measures.',
+		});
+		// The same slider as in the settings: − and + buttons, a number, a glide and a reset button.
+		const tab = Object.create(MinimapSettingTab.prototype);
+		tab.plugin = p;
+		const comps = {};
+		this.sliderRow = tab.withReset(
+			new Setting(inner)
+				.setName('Keep at least this much space clear (px)')
+				.setDesc('If the notes or the bars are not yet clear of the camera cutout, raise this until they are. 0 means no minimum of your own.')
+				.addSlider((sl) => {
+					comps.fsgPadding = sl;
+					const apply = async (v) => {
+						const on = Math.round(Number(v));
+						p.settings.fsgPadding = Math.min(120, Math.max(0, on));
+						await p.saveSettings();
+						this.later(() => this.showUsed(), 450); // the guard applies the new space a moment after the save
+					};
+					sl.setLimits(0, 120, 1).setValue(p.settings.fsgPadding || 0).onChange(apply);
+					tab.addFineControls(sl, 0, 120, 1, apply);
+				}),
+			['fsgPadding'],
+			comps
+		);
+		this.fsUsed = inner.createDiv({ cls: 'nm-hz-status' });
+		inner.createEl('p', {
+			cls: 'nm-hz-note',
+			text: 'Your notes stay where they are while you adjust: the space is applied as you move the slider.',
+		});
+		const done = box.createDiv({ cls: 'nm-hz-row nm-setup-done' });
+		const btn = done.createEl('button', { text: 'Done', cls: 'mod-cta' });
+		btn.addEventListener('click', () => this.close());
+		this.showUsed();
+	}
+
+	fullOpen(on) {
+		if (this.fsFold) this.fsFold.toggleClass('nm-setup-open', !!on);
+		if (on) this.later(() => this.fsFold && this.fsFold.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 280);
+	}
+
+	// What is known right now: the space found, and the space in use on the camera's edge.
+	showUsed() {
+		const p = this.plugin;
+		const g = p.guard;
+		if (!this.fsUsed) return;
+		if (!p.settings.fsgEnabled || !g || !g.running) {
+			this.fsUsed.setText(p.settings.fsgEnabled ? 'Starting…' : 'Full screen is off.');
+			return;
+		}
+		const fmt = (n) => Math.round(n * 10) / 10 + ' px';
+		const used = g.spaceFor(g.cameraSide(), g.measure());
+		const L = p.settings.fsgLearned || {};
+		const found = Math.max(L.top || 0, L.side || 0);
+		this.fsUsed.setText(
+			'Space kept clear on the camera edge: ' + fmt(used) + (found > 0 ? ' (found for this phone: ' + fmt(found) + ').' : p.settings.fsgAuto && L.tried ? ' (an estimate: nothing could be measured).' : '.')
+		);
+	}
+
+	// Measures the space for the camera (see FullScreenGuard.probe) and says what it found.
+	detect() {
+		const g = this.plugin.guard;
+		if (!g || !g.running) {
+			if (this.fsStatus) this.fsStatus.setText('Turn the full screen experience on first.');
+			return;
+		}
+		if (this.detecting) return;
+		this.detecting = true;
+		if (this.detectBtn) this.detectBtn.disabled = true;
+		this.fsStatus.setText('Measuring: the status bar will flash for a moment…');
+		g.redetect((found) => {
+			this.detecting = false;
+			if (!this.detectBtn || !this.detectBtn.isConnected) return;
+			this.detectBtn.disabled = false;
+			this.fsStatus.setText(
+				found > 0
+					? 'Found ' + Math.round(found * 10) / 10 + ' px for the camera and status bar.'
+					: 'Nothing could be measured, so the standard ' + FSG_ESTIMATE + ' px status bar height is used. Raise the slider below if the bars still touch the camera.'
+			);
+			this.later(() => this.showUsed(), 500);
+		});
+	}
+
+	// Plays the exit animation, then really closes.
+	close() {
+		const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		if (this.closing || reduced || !this.containerEl || !this.containerEl.isConnected) {
+			super.close();
+			return;
+		}
+		this.closing = true;
+		this.containerEl.addClass('nm-hz-closing');
+		window.setTimeout(() => super.close(), 190);
+	}
+
+	showCurrent() {
+		const r = this.plugin.settings.refreshRate;
+		this.status.setText('Current: ' + (r ? r + ' Hz' : 'automatic'));
+		if (this.choices) for (const [hz, b] of this.choices) b.toggleClass('nm-hz-current', hz === (r || 0));
+	}
+
+	async choose(hz) {
+		this.plugin.settings.refreshRate = hz;
+		this.plugin.settings.refreshAsked = true;
+		await this.plugin.saveSettings();
+		if (this.full) {
+			this.showCurrent();
+			this.next(); // on to step 2
+		} else {
+			this.close();
+		}
+	}
+
+	// Counts how long frames really take while a finger is on the pad. Phones with adaptive refresh drop to a
+	// lower rate when nothing is touching the screen, so the frames only count while the finger is down.
+	measure(btn) {
+		if (this.stop) return;
+		const pad = this.pad;
+		const dot = this.dot;
+		const gaps = [];
+		let touching = false;
+		let last = 0;
+		let raf = 0;
+		const t0 = performance.now();
+		// Read once: asking for the width on every frame forced a re-layout each time and made the dot stutter.
+		const travel = Math.max(0, pad.clientWidth - 24);
+		const progress = this.progress;
+		progress.style.transform = 'scaleX(0)';
+		pad.removeClass('nm-hz-done');
+		const down = () => {
+			touching = true;
+			last = 0;
+		};
+		const up = () => {
+			touching = false;
+			last = 0;
+		};
+		pad.addEventListener('pointerdown', down);
+		pad.addEventListener('pointerup', up);
+		pad.addEventListener('pointercancel', up);
+		pad.addEventListener('pointerleave', up);
+		pad.addClass('nm-hz-live');
+		btn.disabled = true;
+		this.status.setText('Measuring: keep your finger moving on the box…');
+
+		const end = (done) => {
+			cancelAnimationFrame(raf);
+			pad.removeEventListener('pointerdown', down);
+			pad.removeEventListener('pointerup', up);
+			pad.removeEventListener('pointercancel', up);
+			pad.removeEventListener('pointerleave', up);
+			pad.removeClass('nm-hz-live');
+			btn.disabled = false;
+			this.stop = null;
+			if (!done) {
+				this.showCurrent();
+				return;
+			}
+			const g = gaps.slice(4).sort((a, b) => a - b);
+			if (g.length < 20) {
+				this.status.setText('Not enough frames. Tap Measure again and keep a finger moving on the box.');
+				return;
+			}
+			const med = g[g.length >> 1];
+			const hz = nearestHz(1000 / med) || Math.round(1000 / med);
+			this.plugin.settings.refreshRate = hz;
+			this.plugin.settings.refreshAsked = true;
+			this.plugin.saveSettings();
+			this.status.setText('Measured ' + hz + ' Hz and saved it.');
+			this.result.setText(hz + ' Hz');
+			pad.addClass('nm-hz-done');
+			if (this.choices) for (const [k, b] of this.choices) b.toggleClass('nm-hz-current', k === hz);
+			if (this.full) this.later(() => this.next(), 1300); // the result is seen first, then on to step 2
+		};
+		this.stop = () => end(false);
+
+		const frame = (t) => {
+			// Something has to change on every frame, or the screen has no reason to redraw at full rate.
+			dot.style.transform = 'translate3d(' + (Math.sin(t / 170) * 0.5 + 0.5) * travel + 'px,0,0)';
+			if (touching) {
+				if (last) gaps.push(t - last);
+				last = t;
+				progress.style.transform = 'scaleX(' + Math.min(1, gaps.length / 70) + ')';
+			}
+			if (gaps.length >= 70) return end(true);
+			if (performance.now() - t0 > 15000) return end(true);
+			raf = requestAnimationFrame(frame);
+		};
+		raf = requestAnimationFrame(frame);
+	}
+
+	async onClose() {
+		if (this.stop) this.stop();
+		for (const t of this.timers) window.clearTimeout(t);
+		this.timers.clear();
+		this.contentEl.empty();
+		if (!this.plugin.settings.refreshAsked) {
+			this.plugin.settings.refreshAsked = true;
+			await this.plugin.saveSettings();
+		}
+		if (this.onDone) this.onDone();
+		// The first-run pop-up also takes the person to Obsidian's Mobile settings and turns the Quick Action off.
+		if (this.firstRun) {
+			this.firstRun = false;
+			this.plugin.quietQuickAction();
+		}
+	}
+}
+
+class MinimapSettingTab extends PluginSettingTab {
+	constructor(app, plugin) {
+		super(app, plugin);
+		this.plugin = plugin;
+	}
+
+	// Every toggle here that shows or hides other rows rebuilds the whole tab, and an emptied tab lost its scroll
+	// position, so the list jumped back to the top. Rebuilding now keeps the place: the scroll position is read first
+	// and put back as soon as the rows are drawn again (and once more a frame later, after layout settles).
+	display() {
+		const box = this.scrollBox();
+		const top = box ? box.scrollTop : 0;
+		this.build();
+		if (box && top > 0) {
+			box.scrollTop = top;
+			requestAnimationFrame(() => {
+				box.scrollTop = top;
+			});
+		}
+	}
+
+	// Opens or closes a group of rows with the same motion as the colour panel. Opening: the layout changes once and the
+	// rows fade and slide down into place. Closing: the group shrinks away over a longer, softer curve while the rows
+	// below glide up on their own graphics layers. Not rebuilding the tab keeps the scroll position and everything else.
+	setFold(wrap, open) {
+		if (!wrap) return;
+		const was = !wrap.hasClass('nm-collapsed');
+		if (was === open && !wrap._foldEnd) return;
+		const inner = wrap.firstElementChild;
+		if (wrap._foldEnd) wrap._foldEnd(false);
+		if (wrap._foldOpen) {
+			wrap._foldOpen.cancel();
+			wrap._foldOpen = null;
+		}
+		const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		if (reduced || !wrap.animate || !inner || !inner.animate) {
+			wrap.toggleClass('nm-collapsed', !open);
+			return;
+		}
+		if (open) {
+			wrap.removeClass('nm-collapsed');
+			const a = inner.animate(
+				[
+					{ opacity: 0, transform: 'translateY(-14px)' },
+					{ opacity: 1, transform: 'translateY(0)' },
+				],
+				{ duration: 260, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' }
+			);
+			wrap._foldOpen = a;
+			a.onfinish = () => {
+				wrap._foldOpen = null;
+			};
+			return;
+		}
+		const full = wrap.offsetHeight;
+		// Everything that sits after the group, at its own level and at every level above it (a group can be nested in
+		// another one), is what moves up while the group shrinks.
+		const below = [];
+		const root = this.containerEl;
+		for (let el = wrap; el && el !== root; el = el.parentElement) {
+			for (let n = el.nextElementSibling; n; n = n.nextElementSibling) below.push(n);
+		}
+		// The shrinking group is not the only thing that moves the rows below: the gaps between neighbouring rows change
+		// once the group is clipped (margins stop merging through it), and change again when it is finally removed. Left
+		// alone, the rows glide up and then jump the last few pixels at the very end. So the layout is measured at the four
+		// moments that matter (before, folding at full height, folding at zero height, removed) and the rows below are
+		// moved by the difference with a transform that runs on the same curve as the height, so the whole motion is one
+		// continuous glide from where the rows are now to where they end up.
+		let shiftFrom = 0;
+		let shiftTo = 0;
+		// The first one that is actually drawn: a closed group next to it is display:none and has no position to measure.
+		const ref = below.find((n) => n.getClientRects().length > 0);
+		if (ref) {
+			const box = this.scrollBox();
+			const keep = box ? box.scrollTop : 0;
+			const yA = ref.getBoundingClientRect().top;
+			wrap.addClass('nm-folding');
+			wrap.style.height = full + 'px';
+			const yB = ref.getBoundingClientRect().top;
+			wrap.style.height = '0px';
+			const yC = ref.getBoundingClientRect().top;
+			wrap.style.height = '';
+			wrap.removeClass('nm-folding');
+			wrap.addClass('nm-collapsed');
+			const yD = ref.getBoundingClientRect().top;
+			wrap.removeClass('nm-collapsed');
+			if (box) box.scrollTop = keep;
+			shiftFrom = yA - yB;
+			shiftTo = yD - yC;
+		}
+		for (const n of below) n.style.willChange = 'transform';
+		wrap.addClass('nm-folding');
+		const hAnim = wrap.animate([{ height: full + 'px' }, { height: '0px' }], {
+			duration: 460,
+			easing: 'cubic-bezier(0.32, 0.72, 0, 1)',
+			fill: 'forwards',
+		});
+		const sAnims = [];
+		if (Math.abs(shiftFrom) > 0.5 || Math.abs(shiftTo) > 0.5) {
+			for (const n of below) {
+				if (!n.animate) continue;
+				sAnims.push(
+					n.animate(
+						[{ transform: 'translateY(' + shiftFrom + 'px)' }, { transform: 'translateY(' + shiftTo + 'px)' }],
+						{ duration: 460, easing: 'cubic-bezier(0.32, 0.72, 0, 1)', fill: 'forwards' }
+					)
+				);
+			}
+		}
+		const fAnim = inner.animate(
+			[
+				{ opacity: 1, transform: 'translateY(0)' },
+				{ opacity: 0, transform: 'translateY(-18px)' },
+			],
+			{ duration: 300, easing: 'ease-in', fill: 'forwards' }
+		);
+		wrap._foldEnd = (finished) => {
+			wrap._foldEnd = null;
+			hAnim.onfinish = null;
+			wrap.toggleClass('nm-collapsed', finished);
+			hAnim.cancel();
+			fAnim.cancel();
+			for (const a of sAnims) a.cancel();
+			wrap.removeClass('nm-folding');
+			for (const n of below) n.style.willChange = '';
+		};
+		hAnim.onfinish = () => wrap._foldEnd && wrap._foldEnd(true);
+		// Safety net: some phones never fire onfinish (animations paused while the settings sheet is busy), which left the group
+		// open under a toggle that was already off. Whatever happens, the group is closed shortly after the animation's time.
+		const end = wrap._foldEnd;
+		window.setTimeout(() => {
+			if (wrap._foldEnd === end) end(true);
+		}, 700);
+	}
+
+	// The element that scrolls the settings page.
+	scrollBox() {
+		let el = this.containerEl;
+		while (el && el !== document.body) {
+			if (el.classList && el.classList.contains('vertical-tab-content')) return el;
+			const oy = getComputedStyle(el).overflowY;
+			if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight) return el;
+			el = el.parentElement;
+		}
+		return this.containerEl.closest('.vertical-tab-content') || null;
+	}
+
+	build() {
+		const { containerEl } = this;
+		const p = this.plugin;
+		containerEl.empty();
+		containerEl.addClass('nm-settings');
+
+		new Setting(containerEl).setName('Updates').setHeading();
+
+		new Setting(containerEl)
+			.setName('Check for updates automatically')
+			.setDesc('Checks GitHub about once a day and shows a notice.')
+			.addToggle((t) =>
+				t.setValue(p.settings.autoUpdate).onChange(async (v) => {
+					p.settings.autoUpdate = v;
+					p.saveDirty = true;
+					p.saveSoon();
+				})
+			);
+
+		const updRow = new Setting(containerEl).setName('Version ' + p.installedVersion());
+		let updBtn = null;
+		let spinEl = null;
+		let spinTimer = null;
+		const stopSpin = () => {
+			if (spinTimer) window.clearInterval(spinTimer);
+			spinTimer = null;
+			spinEl = null;
+		};
+		const paintUpdate = () => {
+			const st = p._updState;
+			const u = p._update;
+			let desc = 'Checks GitHub for a newer version.';
+			if (p.settings.lastUpdateCheck) desc = 'Last checked ' + new Date(p.settings.lastUpdateCheck).toLocaleString() + '.';
+			if (st === 'checking') desc = 'Checking…';
+			else if (st === 'installing') desc = 'Downloading and installing ' + (u ? u.version : '') + '…';
+			else if (st === 'current') desc = 'You have the latest version.';
+			else if (st === 'available' && u) desc = 'Version ' + u.version + ' is available.';
+			else if (st === 'error') desc = p._updMsg || 'The update failed.';
+			updRow.setDesc(desc);
+			if (!updBtn) return;
+			const busy = st === 'checking' || st === 'installing';
+			// Not setDisabled(): a disabled button gets a spinning loader from Obsidian, and that animated layer made the
+			// black area behind the modal's rounded corners flash while checking. The button stays enabled but inert
+			// (onClick ignores taps while busy), and a plain class dims it instead.
+			updBtn.buttonEl.toggleClass('nm-upd-busy', busy);
+			updBtn.setButtonText(u ? 'Update to ' + u.version : 'Check for updates');
+			// While it runs, show a small rolling ring in place of the label. It is drawn as text frames swapped from
+			// script, NOT a CSS animation: any continuously animated layer inside the modal made the area behind its
+			// rounded corners flash black on Android, and Obsidian's own disabled-button loader did the same.
+			if (busy) {
+				if (!spinEl || !spinEl.isConnected) {
+					updBtn.buttonEl.empty();
+					spinEl = updBtn.buttonEl.createSpan({ cls: 'nm-upd-spin' });
+				}
+				if (!spinTimer) {
+					let i = 0;
+					const frames = ['\u280B', '\u2819', '\u2839', '\u2838', '\u283C', '\u2834', '\u2826', '\u2827', '\u2807', '\u280F'];
+					const tick = () => {
+						if (!spinEl || !spinEl.isConnected) return stopSpin();
+						spinEl.setText(frames[i++ % frames.length]);
+					};
+					tick();
+					spinTimer = window.setInterval(tick, 90);
+				}
+			} else {
+				stopSpin();
+			}
+			if (u) updBtn.setCta();
+			else updBtn.removeCta();
+		};
+		updRow.addButton((b) => {
+			updBtn = b;
+			b.buttonEl.addClass('nm-upd-btn');
+			b.onClick(async () => {
+				if (p._updBusy) return;
+				const run = p._update ? p.installUpdate() : p.checkForUpdate();
+				paintUpdate(); // shows "Checking…" / "Installing…" while it runs
+				await run;
+				paintUpdate();
+			});
+		});
+		paintUpdate();
+
+		new Setting(containerEl).setName('Controls').setHeading();
+
+		const touchSet = new Setting(containerEl)
+			.setName('Touch controls')
+			.setDesc('Off: touches pass through to the note.')
+			.addToggle((t) =>
+				t.setValue(p.settings.touchEnabled).onChange(async (v) => {
+					p.settings.touchEnabled = v;
+					await p.saveSettings();
+				})
+			);
+
+		new Setting(containerEl)
+			.setName('Hide Obsidian scrollbar')
+			.setDesc('Hides Obsidian\'s own scrollbar.')
+			.addToggle((t) =>
+				t.setValue(p.settings.hideNativeScrollbar !== false).onChange(async (v) => {
+					p.settings.hideNativeScrollbar = v;
+					p.applyNativeScrollbar();
+					await p.saveSettings();
+				})
+			);
+
+		const hideSet = new Setting(containerEl)
+			.setName('Hide scrollbar')
+			.setDesc('Hides the bar.')
+			.addToggle((t) =>
+				t.setValue(p.settings.hideScrollbar).onChange(async (v) => {
+					p.settings.hideScrollbar = v;
+					await p.saveSettings();
+				})
+			);
+
+		const btnSet = new Setting(containerEl)
+			.setName('Header button')
+			.setDesc('Adds a hand button to the note header.')
+			.addToggle((t) =>
+				t.setValue(p.settings.touchButton).onChange(async (v) => {
+					p.settings.touchButton = v;
+					await p.saveSettings();
+				})
+			);
+
+		// These three read differently for the scrollbar and the minimap, so they follow the style.
+		const syncNames = (style) => {
+			const mini = style === 'minimap';
+			const nm = mini ? 'minimap' : 'scrollbar';
+			touchSet.setDesc('Off: touches pass through to the note.');
+			hideSet.setName('Hide ' + nm);
+			hideSet.setDesc(mini ? 'Hides the minimap.' : 'Hides the bar.');
+			btnSet.setDesc('Adds a hand button to the note header.');
+		};
+		syncNames(p.settings.style);
+
+		new Setting(containerEl).setName('Look').setHeading();
+
+		const styleFolds = {};
+		new Setting(containerEl)
+			.setName('Style')
+			.setDesc('Scrollbar: a thin bar. Minimap: a small preview.')
+			.addDropdown((d) =>
+				d
+					.addOption('scrollbar', 'Scrollbar')
+					.addOption('minimap', 'Minimap')
+					.setValue(p.settings.style)
+					.onChange(async (v) => {
+						p.settings.style = v;
+						syncNames(v);
+						this.setFold(styleFolds.sb && styleFolds.sb.wrap, v === 'scrollbar');
+						this.setFold(styleFolds.mm && styleFolds.mm.wrap, v !== 'scrollbar');
+						await p.saveSettings();
+					})
+			);
+
+		new Setting(containerEl)
+			.setName('Side')
+			.setDesc('Which side the bar is on.')
+			.addDropdown((d) =>
+				d
+					.addOption('right', 'Right')
+					.addOption('left', 'Left')
+					.setValue(p.settings.side)
+					.onChange(async (v) => {
+						p.settings.side = v;
+						await p.saveSettings();
+					})
+			);
+
+		// Rows that belong to a toggle sit in a wrapper that folds open and shut (see .nm-collapse), so flipping the
+		// toggle animates them in place instead of rebuilding the whole tab.
+		let host = containerEl; // where the rows being built go (a fold's inner box while one is being filled)
+		const fold = (on) => {
+			const wrap = host.createDiv({ cls: 'nm-collapse' });
+			const inner = wrap.createDiv({ cls: 'nm-collapse-inner' });
+			wrap.toggleClass('nm-collapsed', !on);
+			return { wrap, inner };
+		};
+		const comps = {};
+		const slider = (name, desc, key, min, max, step, adjust, parent) =>
+			this.withReset(new Setting(parent || host)
+				.setName(name)
+				.setDesc(desc)
+				.addSlider((sl) => {
+					comps[key] = sl;
+					const apply = async (v) => {
+						// A slider that is gliding has no step for a moment, and a value caught then (99.99853…) must not be saved:
+						// every value is put back on the slider's own steps first.
+						const dec = step < 1 ? (String(step).split('.')[1] || '').length : 0;
+						const on = Math.round((Number(v) - min) / step) * step + min;
+						v = Math.min(max, Math.max(min, Number(on.toFixed(dec))));
+						p.settings[key] = v;
+						if (adjust) adjust(v);
+						await p.saveSettings();
+					};
+					sl
+						.setLimits(min, max, step)
+						.setValue(typeof p.settings[key] === 'number' ? p.settings[key] : key === 'thumbWidth' ? p.barWidth() : p.inset(key))
+						.onChange(apply);
+					this.addFineControls(sl, min, max, step, apply);
+				}), [key], comps);
+
+		// Page length folds away under the toggle. Switching it must not rebuild the whole tab (that threw the
+		// list back to the top), so the row is always there and only collapses.
+		const pageWrap = containerEl.createDiv({ cls: 'nm-collapse' });
+		const pageInner = pageWrap.createDiv({ cls: 'nm-collapse-inner' });
+		pageWrap.toggleClass('nm-collapsed', p.settings.pageBubble === false);
+
+		new Setting(containerEl)
+			.setName('Page bubble')
+			.setDesc('Shows the page number while you scroll.')
+			.addToggle((t) =>
+				t.setValue(p.settings.pageBubble !== false).onChange(async (v) => {
+					p.settings.pageBubble = v;
+					this.setFold(pageWrap, v);
+					await p.saveSettings();
+					// Whatever the animation did, the row ends up matching the switch.
+					window.setTimeout(() => {
+						if (!pageWrap.isConnected || pageWrap._foldEnd || pageWrap._foldOpen) return;
+						pageWrap.toggleClass('nm-collapsed', p.settings.pageBubble === false);
+					}, 800);
+				})
+			);
+		containerEl.insertBefore(pageWrap, null); // keeps the row right under the toggle
+
+		slider('Page length', 'Characters per page.', 'pageLen', 600, 4000, 100, undefined, pageInner);
+
+		if (Platform.isMobile) {
+			new Setting(containerEl)
+				.setName('Page vibration')
+				.setDesc('A light buzz on each new page.')
+				.addToggle((t) =>
+					t.setValue(p.settings.pageHaptics !== false).onChange(async (v) => {
+						p.settings.pageHaptics = v;
+						await p.saveSettings();
+					})
+				);
+		}
+
+		new Setting(containerEl)
+			.setName('Page bookmarks')
+			.setDesc('Hold the search button to bookmark a page or open bookmarks.')
+			.addToggle((t) =>
+				t.setValue(p.settings.bookmarksOn !== false).onChange(async (v) => {
+					p.settings.bookmarksOn = v;
+					await p.saveSettings();
+				})
+			);
+		new Setting(containerEl)
+			.setName('Your bookmarks')
+			.setDesc('Every bookmarked page.')
+			.addButton((b) =>
+				b.setButtonText('Show').onClick(() => {
+					if (p.settings.bookmarksOn === false) new Notice('Page bookmarks are off.');
+					else p.bookmarks.open();
+				})
+			);
+		new Setting(containerEl)
+			.setName('Search button opens Find')
+			.setDesc('Opens Find instead of the quick switcher. Phone and tablet only.')
+			.addToggle((t) =>
+				t.setValue(p.settings.searchFind === true).onChange(async (v) => {
+					p.settings.searchFind = v;
+					await p.saveSettings();
+				})
+			);
+
+		styleFolds.sb = fold(p.settings.style === 'scrollbar');
+		host = styleFolds.sb.inner;
+		{
+			slider('Bar width', 'Width, in pixels.', 'thumbWidth', 6, 40, 1, () => {
+				const need = p.barWidth() + 6;
+				if (p.settings.hitWidth < need) {
+					p.settings.hitWidth = need;
+					if (comps.hitWidth) comps.hitWidth.setValue(need);
+				}
+			});
+			new Setting(host)
+				.setName('Shape')
+				.setDesc('Corner roundness.')
+				.addDropdown((d) =>
+					d
+						.addOption('pill', 'Pill (fully round)')
+						.addOption('rounded', 'Rounded')
+						.addOption('square', 'Square')
+						.setValue(p.settings.shape)
+						.onChange(async (v) => {
+							p.settings.shape = v;
+							await p.saveSettings();
+						})
+				);
+
+			this.addColorSetting(host, {
+				name: 'Colour',
+				desc: 'Auto follows your theme.',
+				key: 'thumbColor',
+				fallback: '#d19a66',
+			});
+
+			slider('Opacity', 'How solid the bar looks.', 'thumbOpacity', 0.2, 1, 0.05);
+
+			new Setting(host)
+				.setName('Show track')
+				.setDesc('A faint line behind the bar.')
+				.addToggle((t) =>
+					t.setValue(p.settings.showTrack).onChange(async (v) => {
+						p.settings.showTrack = v;
+						await p.saveSettings();
+					})
+				);
+
+			new Setting(host)
+				.setName('Track when idle')
+				.setDesc('Fades away or stays visible when idle.')
+				.addDropdown((d) =>
+					d
+						.addOption('fade', 'Fades away')
+						.addOption('stay', 'Stays visible')
+						.setValue(p.settings.trackIdle === 'stay' ? 'stay' : 'fade')
+						.onChange(async (v) => {
+							p.settings.trackIdle = v === 'stay' ? 'stay' : 'fade';
+							// Staying: bring back any track that was already fading or gone.
+							if (p.settings.trackIdle === 'stay') for (const st of p.states.values()) p.unfoldGroove(st);
+							await p.saveSettings();
+						})
+				);
+
+			new Setting(host)
+				.setName('Glow')
+				.setDesc('A soft glow around the bar.')
+				.addToggle((t) =>
+					t.setValue(p.settings.glow).onChange(async (v) => {
+						p.settings.glow = v;
+						this.setFold(glowFold.wrap, v);
+						await p.saveSettings();
+					})
+				);
+
+			const glowFold = fold(p.settings.glow);
+			this.addColorSetting(glowFold.inner, {
+				name: 'Glow colour',
+				desc: 'Auto matches the bar.',
+				key: 'glowColor',
+				fallback: '#d19a66',
+			});
+			slider('Glow size', 'How far the glow spreads.', 'glowBlur', 0, 40, 1, undefined, glowFold.inner);
+			slider('Glow strength', 'How thick the glow is.', 'glowSpread', 0, 10, 1, undefined, glowFold.inner);
+			slider('Glow opacity', 'How bright the glow is.', 'glowOpacity', 0.1, 1, 0.05, undefined, glowFold.inner);
+
+			const dev = p.device();
+			const auto = ['insetTop', 'insetBottom', 'insetEdge'].every((k) => p.settings[k] === null);
+			new Setting(host).setName('Margins and arrows').setHeading();
+
+			const marginText = (isAuto) =>
+				(isAuto ? 'Automatic: ' : 'Custom. Default: ') +
+				'top ' + dev.insetTop + ', bottom ' + dev.insetBottom + ', side ' + dev.insetEdge + ' px.';
+			const marginRow = new Setting(host)
+				.setName('Margins for this device')
+				.setDesc(marginText(auto))
+				.addButton((b) => {
+					b
+						.setButtonText('Use device defaults')
+						.setDisabled(auto)
+						.onClick(async () => {
+							p.settings.insetTop = null;
+							p.settings.insetBottom = null;
+							p.settings.insetEdge = null;
+							await p.saveSettings();
+							// Update the row and the three sliders where they are; nothing is rebuilt.
+							marginRow.setDesc(marginText(true));
+							b.setDisabled(true);
+							for (const k of ['insetTop', 'insetBottom', 'insetEdge']) {
+								if (comps[k]) comps[k].setValue(p.inset(k));
+							}
+						});
+				});
+
+			slider('Top margin', 'Space above the bar.', 'insetTop', 0, 240, 2);
+			slider('Bottom margin', 'Space below the bar.', 'insetBottom', 0, 240, 2);
+			slider('Edge margin', 'Gap to the screen edge.', 'insetEdge', 0, 60, 1);
+			slider('Touch area', 'Width of the touch zone.', 'hitWidth', 20, 140, 2, (v) => {
+				const need = p.barWidth() + 6;
+				if (v < need) {
+					p.settings.hitWidth = need;
+					if (comps.hitWidth) comps.hitWidth.setValue(need);
+				}
+			});
+
+			new Setting(host)
+				.setName('Arrow buttons')
+				.setDesc('Up and down arrow buttons.')
+				.addToggle((t) =>
+					t.setValue(p.settings.showArrows).onChange(async (v) => {
+						p.settings.showArrows = v;
+						this.setFold(arrowFold.wrap, v);
+						await p.saveSettings();
+					})
+				);
+
+			const arrowFold = fold(p.settings.showArrows);
+			slider('Arrow size', 'Button size, in pixels.', 'arrowSize', 14, 80, 1, undefined, arrowFold.inner);
+			new Setting(arrowFold.inner)
+				.setName('Arrow tap does')
+				.setDesc('Scroll a step, or jump to the next heading.')
+				.addDropdown((d) =>
+					d
+						.addOption('step', 'Scroll a step')
+						.addOption('heading', 'Jump to heading')
+						.setValue(p.settings.arrowTap === 'heading' ? 'heading' : 'step')
+						.onChange(async (v) => {
+							p.settings.arrowTap = v;
+							this.setFold(stepFold.wrap, v === 'step');
+							await p.saveSettings();
+						})
+				);
+			const outer = host;
+			host = arrowFold.inner;
+			const stepFold = fold(p.settings.arrowTap !== 'heading');
+			host = outer;
+			slider('Step per tap', 'Distance per tap, in pixels.', 'stepSize', 40, 600, 10, undefined, stepFold.inner);
+			slider('Hold speed', 'Scroll speed while holding.', 'holdSpeed', 100, 4000, 20, undefined, arrowFold.inner);
+		}
+		host = containerEl;
+		styleFolds.mm = fold(p.settings.style !== 'scrollbar');
+		host = styleFolds.mm.inner;
+		{
+			new Setting(host)
+				.setName('Fast rendering')
+				.setDesc('Faster on long notes.')
+				.addToggle((t) =>
+					t.setValue(p.settings.fastRender).onChange(async (v) => {
+						p.settings.fastRender = v;
+						await p.saveSettings();
+					})
+				);
+
+			slider('Width', 'Width, as a % of the note.', 'width', 3, 30, 1);
+			slider('Minimap edge margin', 'Gap to the screen edge.', 'mapEdge', 0, 40, 1);
+			slider('Minimap top margin', 'Gap below the header.', 'mapTop', 0, 200, 1);
+			slider('Minimap bottom margin', 'Gap above the bottom bar.', 'mapBottom', 0, 200, 1);
+			slider('Top offset', 'Where it starts, in %.', 'top', 0, 50, 1);
+			slider('Height', 'Height, in %.', 'height', 20, 100, 5);
+		
+		}
+		host = containerEl;
+
+		new Setting(containerEl).setName('Scrolling').setHeading();
+
+		new Setting(containerEl)
+			.setName('Smooth scrolling')
+			.setDesc('A soft glide instead of jumping.')
+			.addToggle((t) =>
+				t.setValue(p.settings.smooth).onChange(async (v) => {
+					p.settings.smooth = v;
+					this.setFold(smoothFold.wrap, v);
+					await p.saveSettings();
+				})
+			);
+
+		const smoothFold = fold(p.settings.smooth);
+		slider('Glide length', 'Glide time, in milliseconds.', 'smoothMs', 80, 800, 20, undefined, smoothFold.inner);
+		slider('Ignore small movements', 'Ignores small finger drift. 0 = off.', 'dragSlop', 0, 24, 1);
+
+		{
+			const cur = p.settings.refreshRate || 0;
+			const rates = [60, 90, 120, 144];
+			if (cur && !rates.includes(cur)) rates.push(cur);
+			rates.sort((a, b) => a - b);
+			let rateDD = null;
+			new Setting(containerEl)
+				.setName('Screen refresh rate')
+				.setDesc('Leave on Automatic unless it looks jumpy.')
+				.addDropdown((d) => {
+					rateDD = d;
+					d.addOption('0', 'Automatic');
+					for (const r of rates) d.addOption(String(r), r + ' Hz');
+					d.setValue(String(cur)).onChange(async (v) => {
+						p.settings.refreshRate = Number(v) || 0;
+						p.settings.refreshAsked = true;
+						await p.saveSettings();
+					});
+				})
+				.addButton((b) =>
+					b.setButtonText('Measure').onClick(() => {
+						new RefreshRateModal(this.app, p, () => {
+							// Show the measured rate in the dropdown without rebuilding the page.
+							const now = p.settings.refreshRate || 0;
+							if (rateDD && !rateDD.selectEl.querySelector('option[value="' + now + '"]')) rateDD.addOption(String(now), now + ' Hz');
+							if (rateDD) rateDD.setValue(String(now));
+						}).open();
+					})
+				);
+			if (Platform.isMobileApp) {
+				new Setting(containerEl)
+					.setName('Setup')
+					.setDesc('Runs the first-time setup again.')
+					.addButton((b) => b.setButtonText('Open setup').onClick(() => new RefreshRateModal(this.app, p, null, false, true).open()));
+			}
+		}
+
+		new Setting(containerEl)
+			.setName('Animate top and bottom bars')
+			.setDesc('Slides the header and bottom bar away while you scroll.')
+			.addToggle((t) =>
+				t.setValue(p.settings.animateBars).onChange(async (v) => {
+					p.settings.animateBars = v;
+					await p.saveSettings();
+					p.refreshBarsSetting();
+					this.setFold(barsFold.wrap, v);
+				})
+			);
+
+		const barsFold = fold(p.settings.animateBars);
+		{
+			new Setting(barsFold.inner)
+				.setName('Bar animation')
+				.setDesc('How the bars move.')
+				.addDropdown((d) =>
+					d
+						.addOption('slide-fade', 'Slide and fade')
+						.addOption('slide', 'Slide only')
+						.addOption('fade', 'Fade only')
+						.setValue(p.settings.barsStyle || 'slide-fade')
+						.onChange(async (v) => {
+							p.settings.barsStyle = v;
+							await p.saveSettings();
+							p.applyBarsLook();
+						})
+				);
+			slider('Bar animation speed', 'Slide time, in milliseconds.', 'barsMs', 150, 900, 10, () => p.applyBarsLook(), barsFold.inner);
+		}
+
+		// ---- Tab arrows (merged from the Tab Arrows plugin) ----
+		// Off by default. The rows sit in a fold, so they open and close with the same motion as the other groups.
+		host = containerEl;
+		new Setting(containerEl).setName('Tab arrows').setHeading();
+		const taOn = p.settings.taOn === true;
+		new Setting(containerEl)
+			.setName('Arrows switch tabs')
+			.setDesc('Phone and tablet only. The bottom bar arrows switch tabs.')
+			.addToggle((t) =>
+				t.setValue(taOn).onChange(async (v) => {
+					p.settings.taOn = v;
+					this.setFold(taFold.wrap, v);
+					await p.saveSettings();
+				})
+			);
+		const taFold = fold(taOn);
+		{
+			if (!Platform.isMobile) {
+				taFold.inner.createEl('p', {
+					cls: 'setting-item-description',
+					text: 'The bottom bar with these arrows is only in the mobile app, so nothing here does anything on this device.',
+				});
+			}
+			if (p.tabArrows && p.tabArrows.conflict()) {
+				taFold.inner.createEl('p', {
+					cls: 'setting-item-description',
+					text: 'The separate Tab Arrows plugin is turned on. Turn it off first: with both on, every tap would be handled twice.',
+				});
+			}
+			new Setting(taFold.inner)
+				.setName('Wrap around')
+				.setDesc('Go from the last tab to the first.')
+				.addToggle((t) =>
+					t.setValue(p.settings.taWrap !== false).onChange(async (v) => {
+						p.settings.taWrap = v;
+						await p.saveSettings();
+					})
+				);
+			new Setting(taFold.inner)
+				.setName('Pop-up pill')
+				.setDesc('Shows which tab you moved to.')
+				.addToggle((t) =>
+					t.setValue(p.settings.taPill !== false).onChange(async (v) => {
+						p.settings.taPill = v;
+						this.setFold(taBtnFold.wrap, !v);
+						await p.saveSettings();
+					})
+				);
+			// With the pill on, the tab button is the number-free icon, so there is nothing to choose.
+			host = taFold.inner;
+			const taBtnFold = fold(p.settings.taPill === false);
+			host = containerEl;
+			new Setting(taBtnFold.inner)
+				.setName('Tab button')
+				.setDesc('What the tab button shows.')
+				.addDropdown((d) =>
+					d
+						.addOption('current', 'Current tab number')
+						.addOption('fraction', 'Current of total (2/5)')
+						.setValue(p.settings.taTabButton)
+						.onChange(async (v) => {
+							p.settings.taTabButton = v;
+							await p.saveSettings();
+						})
+				);
+			new Setting(taFold.inner)
+				.setName('Buzz when switching')
+				.setDesc('A small buzz when the tab changes.')
+				.addToggle((t) =>
+					t.setValue(p.settings.taBuzz === true).onChange(async (v) => {
+						p.settings.taBuzz = v;
+						await p.saveSettings();
+					})
+				);
+			new Setting(taFold.inner)
+				.setName('Show a notice on every tap')
+				.setDesc('For troubleshooting.')
+				.addToggle((t) =>
+					t.setValue(p.settings.taDebug === true).onChange(async (v) => {
+						p.settings.taDebug = v;
+						await p.saveSettings();
+					})
+				);
+		}
+
+		// ---- Note zoom ----
+		// Off by default. The rows sit in a fold, like the other groups.
+		host = containerEl;
+		new Setting(containerEl).setName('Note zoom').setHeading();
+		const zoomOn = p.settings.zoomOn === true;
+		new Setting(containerEl)
+			.setName('Pinch to zoom notes')
+			.setDesc('Pinch with two fingers to resize text. Phone and tablet only.')
+			.addToggle((t) =>
+				t.setValue(zoomOn).onChange(async (v) => {
+					p.settings.zoomOn = v;
+					this.setFold(zoomFold.wrap, v);
+					await p.saveSettings();
+				})
+			);
+		const zoomFold = fold(zoomOn);
+		{
+			new Setting(zoomFold.inner)
+				.setName('Zoom each note separately')
+				.setDesc('Each note keeps its own zoom.')
+				.addToggle((t) =>
+					t.setValue(p.settings.zoomPerNote === true).onChange(async (v) => {
+						p.settings.zoomPerNote = v;
+						await p.saveSettings();
+					})
+				);
+			new Setting(zoomFold.inner)
+				.setName('Zoom embedded SVGs')
+				.setDesc('SVG drawings zoom with the text.')
+				.addToggle((t) =>
+					t.setValue(p.settings.zoomSvg !== false).onChange(async (v) => {
+						p.settings.zoomSvg = v;
+						await p.saveSettings();
+					})
+				);
+			new Setting(zoomFold.inner)
+				.setName('Show zoom percent')
+				.setDesc('Shows the percent while you zoom.')
+				.addToggle((t) =>
+					t.setValue(p.settings.zoomShow !== false).onChange(async (v) => {
+						p.settings.zoomShow = v;
+						await p.saveSettings();
+					})
+				);
+			slider('Smallest zoom', 'Smallest size, in %.', 'zoomMin', 25, 100, 5, undefined, zoomFold.inner);
+			slider('Largest zoom', 'Largest size, in %.', 'zoomMax', 100, 500, 10, undefined, zoomFold.inner);
+			new Setting(zoomFold.inner)
+				.setName('Reset every note to 100%')
+				.setDesc('Puts every note back to 100%.')
+				.addButton((b) =>
+					b.setButtonText('Reset zoom').onClick(async () => {
+						p.settings.zoomPct = 100;
+						p.settings.zoomNotes = {};
+						await p.saveSettings();
+						new Notice('Zoom reset to 100%.');
+					})
+				);
+		}
+
+		new Setting(containerEl).setName('Rotation fix').setHeading();
+		const rgfOn = p.settings.rgfEnabled !== false;
+		new Setting(containerEl)
+			.setName('Fix the glitch when the screen rotates')
+			.setDesc('Fixes the layout glitch when the phone turns. Phone and tablet only.')
+			.addToggle((t) =>
+				t.setValue(rgfOn).onChange(async (v) => {
+					p.settings.rgfEnabled = v;
+					this.setFold(rgfFold.wrap, v);
+					await p.saveSettings();
+				})
+			);
+		const rgfFold = fold(rgfOn);
+		{
+			new Setting(rgfFold.inner)
+				.setName('Hide the note while rotating')
+				.setDesc('Covers the half-resized frames while turning.')
+				.addToggle((t) =>
+					t.setValue(p.settings.rgfHide !== false).onChange(async (v) => {
+						p.settings.rgfHide = v;
+						await p.saveSettings();
+					})
+				);
+			new Setting(rgfFold.inner)
+				.setName('Restore scroll position')
+				.setDesc('Keeps your place in the note.')
+				.addToggle((t) =>
+					t.setValue(p.settings.rgfRestore !== false).onChange(async (v) => {
+						p.settings.rgfRestore = v;
+						await p.saveSettings();
+					})
+				);
+			slider('Settle delay (ms)', 'Wait time before the layout is released, in ms. Raise it if glitches remain.', 'rgfSettleMs', 80, 400, 20, undefined, rgfFold.inner);
+		}
+
+		new Setting(containerEl).setName('Performance').setHeading();
+
+		new Setting(containerEl)
+			.setName('Get ready while Obsidian starts')
+			.setDesc('Prepares at start-up for a smoother first scroll.')
+			.addToggle((t) =>
+				t.setValue(p.settings.startPrep).onChange(async (v) => {
+					p.settings.startPrep = v;
+					if (!v) p.removeStartHook();
+					await p.saveSettings();
+				})
+			);
+
+		new Setting(containerEl)
+			.setName('Faster loading and smoother holding')
+			.setDesc('Smoother on long or heavy notes.')
+			.addToggle((t) =>
+				t.setValue(p.settings.holdLite).onChange(async (v) => {
+					p.settings.holdLite = v;
+					if (!v) {
+						p.liteOff();
+						p.uninstallLoadBoost();
+					} else {
+						p._boostBad = false;
+						p.installLoadBoost();
+						p.warmSoon();
+					}
+					for (const st of p.states.values()) {
+						st.cmBad = false;
+						st.peekWait = 0;
+					}
+					await p.saveSettings();
+				})
+			);
+
+		new Setting(containerEl)
+			.setName('Hold back jumps')
+			.setDesc('Stops the note jumping while you hold an arrow.')
+			.addToggle((t) =>
+				t.setValue(p.settings.holdGuard !== false).onChange(async (v) => {
+					p.settings.holdGuard = v;
+					await p.saveSettings();
+				})
+			);
+
+		new Setting(containerEl)
+			.setName('Scroll diagnostics')
+			.setDesc('For troubleshooting.')
+			.addToggle((t) =>
+				t.setValue(p.settings.diagnostics).onChange(async (v) => {
+					p.settings.diagnostics = v;
+					await p.saveSettings();
+				})
+			);
+
+		new Setting(containerEl).setName('Other').setHeading();
+
+		new Setting(containerEl)
+			.setName('Hide on mobile')
+			.setDesc('Turns the minimap off on phones and tablets.')
+			.addToggle((t) =>
+				t.setValue(p.settings.hideOnMobile).onChange(async (v) => {
+					p.settings.hideOnMobile = v;
+					await p.saveSettings();
+				})
+			);
+
+		this.renderExclusions(containerEl);
+
+		// ---- Experimental ----
+		// Everything here is off by default. The Full Screen Guard rows sit in a fold, so they open and close with the
+		// same motion as the other groups, and the slider is the same one used everywhere else (minus and plus buttons,
+		// a number that always shows the value, a glide, and a reset button).
+		host = containerEl;
+		new Setting(containerEl).setName('Experimental').setHeading();
+		containerEl.createEl('p', {
+			cls: 'setting-item-description',
+			text: 'Experimental features are new and may misbehave or change. Each one is off by default.',
+		});
+
+		const guardOn = p.settings.fsgEnabled === true;
+		new Setting(containerEl)
+			.setName('Full Screen Guard (experimental)')
+			.setDesc('Hides the status bar and keeps notes clear of the camera. Phone only.')
+			.addToggle((t) =>
+				t.setValue(guardOn).onChange(async (v) => {
+					p.settings.fsgEnabled = v;
+					this.setFold(guardFold.wrap, v);
+					await p.saveSettings();
+					guardReadout(true);
+				})
+			);
+
+		const guardFold = fold(guardOn);
+		let readoutRow = null;
+		// The line under the settings reads the phone's insets (a forced layout), so while a slider moves it is redrawn
+		// once after the last step, not on every one. Refresh and the other controls redraw it at once.
+		let readoutT = 0;
+		const guardReadoutNow = () => {
+			window.clearTimeout(readoutT);
+			readoutT = 0;
+			if (readoutRow && readoutRow.settingEl.isConnected && p.guard) readoutRow.setDesc(p.guard.describe());
+		};
+		const guardReadout = (soon) => {
+			if (!soon) return guardReadoutNow();
+			window.clearTimeout(readoutT);
+			readoutT = window.setTimeout(guardReadoutNow, 300);
+		};
+		{
+			if (!Platform.isMobileApp) {
+				guardFold.inner.createEl('p', {
+					cls: 'setting-item-description',
+					text: 'Full Screen Guard only works in the Obsidian phone app. Nothing here does anything on desktop.',
+				});
+			}
+
+			new Setting(guardFold.inner)
+				.setName('Force full screen')
+				.setDesc('Keeps the status bar hidden.')
+				.addToggle((t) =>
+					t.setValue(p.settings.fsgForce !== false).onChange(async (v) => {
+						p.settings.fsgForce = v;
+						await p.saveSettings();
+					})
+				);
+
+			new Setting(guardFold.inner)
+				.setName("Keep Obsidian's Auto full screen on")
+				.setDesc('Turns Obsidian\'s Auto full screen back on if it gets switched off.')
+				.addToggle((t) =>
+					t.setValue(p.settings.fsgKeepAuto !== false).onChange(async (v) => {
+						p.settings.fsgKeepAuto = v;
+						await p.saveSettings();
+					})
+				);
+
+			new Setting(guardFold.inner)
+				.setName('Camera position')
+				.setDesc('Which screen edge has the camera.')
+				.addDropdown((d) =>
+					d
+						.addOptions({ 'device-top': 'Top of phone (follows rotation)', top: 'Always the top of the screen', left: 'Always the left side', right: 'Always the right side' })
+						.setValue(p.settings.fsgCameraEdge)
+						.onChange(async (v) => {
+							p.settings.fsgCameraEdge = v;
+							await p.saveSettings();
+							guardReadout(true);
+						})
+				);
+
+			new Setting(guardFold.inner)
+				.setName('Detect the space automatically')
+				.setDesc('Measures the space the camera needs.')
+				.addToggle((t) =>
+					t.setValue(p.settings.fsgAuto !== false).onChange(async (v) => {
+						p.settings.fsgAuto = v;
+						await p.saveSettings();
+						guardReadout(true);
+					})
+				);
+
+			slider(
+				'Keep at least this much space clear (px)',
+				'Minimum space to keep clear, in pixels. 0 = none.',
+				'fsgPadding',
+				0,
+				120,
+				1,
+				() => guardReadout(true),
+				guardFold.inner
+			);
+
+			readoutRow = new Setting(guardFold.inner)
+				.setName('What Android reports right now')
+				.addButton((b) => b.setButtonText('Refresh').onClick(() => guardReadoutNow()))
+				.addButton((b) =>
+					b.setButtonText('Detect again').onClick(() => {
+						if (!p.guard) return;
+						if (!p.guard.running) {
+							new Notice('Turn Full Screen Guard on first.');
+							return;
+						}
+						new Notice('Measuring: the status bar will flash for a moment.', 2500);
+						p.guard.redetect((found) => {
+							guardReadoutNow();
+							new Notice(
+								found > 0
+									? 'Camera space found: ' + Math.round(found * 10) / 10 + ' px.'
+									: 'Nothing could be measured, so the standard ' + FSG_ESTIMATE + ' px estimate is used. Raise the slider if the bars still touch the camera.',
+								6000
+							);
+						});
+					})
+				);
+			guardReadoutNow();
+		}
+	}
+
+	// Fine control for a slider: a minus and a plus button that move it exactly one step (hold to repeat), and a
+	// number that always shows the current value, so you no longer have to land a finger on the exact notch.
+	addFineControls(sl, min, max, step, apply) {
+		const ctl = sl.sliderEl.parentElement;
+		if (!ctl) return;
+		const dec = step < 1 ? (String(step).split('.')[1] || '').length : 0;
+		const fmt = (v) => (dec ? Number(v).toFixed(dec) : String(Math.round(Number(v))));
+
+		const readout = createEl('span', { cls: 'nm-slider-value' });
+		const bubbleHooks = { show: () => {}, hide: () => {}, bubble: null };
+		// The filled part of the pill track follows the value (CSS reads --nm-frac, 0 to 1).
+		const show = () => {
+			readout.setText(fmt(sl.getValue()));
+			if (bubbleHooks.bubble) bubbleHooks.bubble.setText(fmt(sl.getValue()));
+			(sl.sliderEl.parentElement || sl.sliderEl).style.setProperty('--nm-frac', String(Math.min(1, Math.max(0, (Number(sl.getValue()) - min) / (max - min || 1)))));
+		};
+
+		// The thumb glides to its new place instead of jumping. A range input only sits on whole steps, so while it
+		// glides the step is lifted (step="any"), then put back and the value snapped to the exact target. The setting
+		// itself changes at once; only the picture eases. Pressing again mid-glide carries on from where the thumb is.
+		const input = sl.sliderEl;
+		const GLIDE_MS = 170;
+		let raf = 0;
+		let tgt = null; // where the glide is heading
+		const reduced = () => !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
+		const endGlide = () => {
+			if (raf) cancelAnimationFrame(raf);
+			raf = 0;
+			tgt = null;
+			input.step = String(step);
+			input.removeClass('nm-slider-gliding');
+		};
+
+		const glideTo = (to) => {
+			if (raf) cancelAnimationFrame(raf);
+			raf = 0;
+			const from = Number(input.value);
+			if (reduced() || from === to) {
+				endGlide();
+				sl.setValue(to);
+				return;
+			}
+			tgt = to;
+			input.step = 'any';
+			input.addClass('nm-slider-gliding');
+			const t0 = performance.now();
+			const frame = (now) => {
+				const t = Math.min(1, (now - t0) / GLIDE_MS);
+				if (t < 1) {
+					sl.setValue(from + (to - from) * (1 - Math.pow(1 - t, 3)));
+					raf = requestAnimationFrame(frame);
+				} else {
+					endGlide();
+					sl.setValue(to);
+				}
+			};
+			raf = requestAnimationFrame(frame);
+		};
+
+		// A finger on the slider itself takes over from any glide.
+		input.addEventListener('pointerdown', endGlide);
+
+		const stepBy = (dir) => {
+			const cur = tgt !== null ? tgt : Number(sl.getValue());
+			let nv = Math.round((cur - min) / step) * step + min + dir * step;
+			nv = Math.min(max, Math.max(min, Number(nv.toFixed(dec))));
+			if (nv === cur) return;
+			glideTo(nv);
+			apply(nv);
+		};
+
+		const makeBtn = (label, dir, aria) => {
+			const btn = createEl('button', { cls: ['nm-step-btn', dir < 0 ? 'nm-step-minus' : 'nm-step-plus'], attr: { 'aria-label': aria, type: 'button' } });
+			let delay = null;
+			let rep = null;
+			const stop = () => {
+				if (delay) window.clearTimeout(delay);
+				if (rep) window.clearInterval(rep);
+				delay = rep = null;
+			};
+			btn.addEventListener('pointerdown', (e) => {
+				e.preventDefault();
+				stop();
+				bubbleHooks.show();
+				stepBy(dir);
+				// Holding repeats, after a short pause so a single tap is always exactly one step.
+				delay = window.setTimeout(() => {
+					delay = null;
+					rep = window.setInterval(() => stepBy(dir), 90);
+				}, 400);
+			});
+			for (const ev of ['pointerup', 'pointerleave', 'pointercancel']) btn.addEventListener(ev, () => { stop(); bubbleHooks.hide(450); });
+			btn.addEventListener('contextmenu', (e) => e.preventDefault());
+			return btn;
+		};
+
+		// One row of its own holds [minus] [slider] [plus] [number]. Obsidian's phone layout stretches loose buttons and
+		// wraps controls, which pushed the slider off the screen; inside this row nothing can grow past the width.
+		const row = createDiv({ cls: 'nm-slider-row' });
+		ctl.insertBefore(row, sl.sliderEl);
+		row.appendChild(makeBtn('\u2212', -1, 'Decrease by one step'));
+		// The groove is drawn by two plain elements behind the input, so the thumb sits dead centre on it.
+		const wrap = createDiv({ cls: 'nm-slider-wrap' });
+		const groove = wrap.createDiv({ cls: 'nm-slider-groove' });
+		groove.createDiv({ cls: 'nm-slider-fill' });
+		wrap.appendChild(sl.sliderEl);
+		wrap.createDiv({ cls: 'nm-slider-thumb' });
+		// The pop-up that grows out of the pill while the slider is in use and shows the number.
+		const bubble = wrap.createDiv({ cls: 'nm-slider-bubble' });
+		let hideT = 0;
+		const showBubble = () => {
+			window.clearTimeout(hideT);
+			row.addClass('nm-active');
+		};
+		const hideBubble = (delay) => {
+			window.clearTimeout(hideT);
+			hideT = window.setTimeout(() => row.removeClass('nm-active'), delay);
+		};
+		sl.sliderEl.addEventListener('pointerdown', showBubble);
+		for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture', 'change']) sl.sliderEl.addEventListener(ev, () => hideBubble(150));
+		bubbleHooks.show = showBubble;
+		bubbleHooks.hide = hideBubble;
+		bubbleHooks.bubble = bubble;
+		row.appendChild(wrap);
+		row.appendChild(makeBtn('+', 1, 'Increase by one step'));
+		row.appendChild(readout);
+		// Anything else Obsidian put next to the slider (its own value label) would repeat our number: hide it.
+		for (const k of Array.from(ctl.children)) if (k !== row) k.style.display = 'none';
+		const item = ctl.closest('.setting-item');
+		if (item) item.addClass('nm-slider-setting');
+
+		// Keep the number right when the slider is dragged, or set from code (the reset button glides it).
+		sl.sliderEl.addEventListener('input', show);
+		const setValue = sl.setValue.bind(sl);
+		sl.setValue = (v) => {
+			const r = setValue(v);
+			show();
+			return r;
+		};
+		show();
+	}
+
+	// Adds a reset button that puts the given settings back to their defaults. The icon spins and the
+	// slider glides to its default value instead of jumping.
+	withReset(setting, keys, comps) {
+		const p = this.plugin;
+		setting.addExtraButton((b) =>
+			b
+				.setIcon('rotate-ccw')
+				.setTooltip('Reset to default')
+				.onClick(async () => {
+					const btn = b.extraSettingsEl;
+					btn.removeClass('nm-reset-spin');
+					void btn.offsetWidth; // restart the animation if clicked again
+					btn.addClass('nm-reset-spin');
+					window.setTimeout(() => btn.removeClass('nm-reset-spin'), 600);
+
+					for (const k of keys) {
+						const sl = comps && comps[k];
+						p.settings[k] = DEFAULTS[k];
+						if (!sl || !sl.sliderEl) continue;
+						const from = Number(sl.getValue());
+						const to = typeof DEFAULTS[k] === 'number' ? DEFAULTS[k] : k === 'thumbWidth' ? p.barWidth() : p.inset(k);
+						sl.sliderEl.addClass('nm-slider-gliding');
+						const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+						const dur = reduce || from === to ? 0 : 380;
+						const t0 = performance.now();
+						const step = (now) => {
+							const t = dur ? Math.min(1, (now - t0) / dur) : 1;
+							const e = 1 - Math.pow(1 - t, 3); // ease-out
+							sl.setValue(from + (to - from) * e);
+							if (t < 1) requestAnimationFrame(step);
+							else {
+								sl.setValue(to);
+								sl.sliderEl.removeClass('nm-slider-gliding');
+							}
+						};
+						requestAnimationFrame(step);
+					}
+					await p.saveSettings();
+				})
+		);
+		return setting;
+	}
+
+	// One colour setting. A row with "Auto" and "Custom" switches between following the theme and using your own
+	// colour. Custom opens a panel holding the hex box, the picker and the quick picks. Typing a code or tapping a
+	// colour makes it Custom; tapping Auto goes back to the theme, and tapping Custom again brings back the last
+	// custom colour.
+	addColorSetting(containerEl, { name, desc, key, fallback }) {
+		const p = this.plugin;
+		let picker = null;
+		let text = null;
+		if (!p._lastCustomColour) p._lastCustomColour = {};
+		const remember = (hex) => {
+			if (hex) p._lastCustomColour[key] = hex;
+		};
+		remember(p.settings[key]);
+
+		const swatchButtons = []; // { btn, hex, tick } for the quick picks
+		let autoBtn = null;
+		let customBtn = null;
+		let customDot = null;
+		let panel = null;
+		// Custom was tapped but no colour has been chosen yet: the panel is open with an empty box, and the colour
+		// stays on the theme until a code is typed or a colour is picked.
+		let pendingCustom = false;
+		let panelOpen = null; // unknown until the first draw, which sets it without animating
+		let panelAnim = null;
+		let inner = null;
+
+		// Opens or closes the panel. Opening: the page layout changes once and the contents fade and slide in (cheap on
+		// a phone). Closing: the panel shrinks back to its small size over a longer, softer curve. While it shrinks the
+		// settings below it are given their own graphics layers, so they glide up without being redrawn on every frame.
+		let endClose = null; // stops a close that is still running and puts everything back
+		const setPanelOpen = (open) => {
+			if (!panel || open === panelOpen) return;
+			const first = panelOpen === null;
+			panelOpen = open;
+			if (endClose) endClose(false);
+			if (panelAnim) {
+				panelAnim.onfinish = null;
+				panelAnim.cancel();
+				panelAnim = null;
+			}
+			const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+			if (first || reduced || !inner.animate || !panel.animate) {
+				panel.toggleClass('is-closed', !open);
+				return;
+			}
+			if (open) {
+				panel.removeClass('is-closed');
+				panelAnim = inner.animate(
+					[
+						{ opacity: 0, transform: 'translateY(-14px)' },
+						{ opacity: 1, transform: 'translateY(0)' },
+					],
+					{ duration: 260, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' }
+				);
+				panelAnim.onfinish = () => {
+					panelAnim = null;
+				};
+				return;
+			}
+
+			const full = panel.offsetHeight;
+			const below = [];
+			for (let n = setting.settingEl.nextElementSibling; n && below.length < 40; n = n.nextElementSibling) below.push(n);
+			for (const n of below) n.style.willChange = 'transform';
+			panel.addClass('nm-colour-collapsing');
+			const hAnim = panel.animate([{ height: full + 'px', marginTop: '0px' }, { height: '0px', marginTop: '-12px' }], {
+				duration: 460,
+				easing: 'cubic-bezier(0.32, 0.72, 0, 1)',
+				fill: 'forwards',
+			});
+			const fAnim = inner.animate(
+				[
+					{ opacity: 1, transform: 'translateY(0)' },
+					{ opacity: 0, transform: 'translateY(-18px)' },
+				],
+				{ duration: 300, easing: 'ease-in', fill: 'forwards' }
+			);
+			panelAnim = hAnim;
+			endClose = (finished) => {
+				endClose = null;
+				hAnim.onfinish = null;
+				panel.toggleClass('is-closed', finished);
+				hAnim.cancel();
+				fAnim.cancel();
+				panel.removeClass('nm-colour-collapsing');
+				for (const n of below) n.style.willChange = '';
+				if (panelAnim === hAnim) panelAnim = null;
+			};
+			hAnim.onfinish = () => endClose && endClose(true);
+		};
+
+		const markSelected = () => {
+			const cur = p.settings[key] || '';
+			const custom = cur !== '' || pendingCustom;
+			for (const { btn, hex, tick } of swatchButtons) {
+				const on = hex === cur;
+				btn.toggleClass('is-selected', on);
+				btn.setAttr('aria-pressed', on ? 'true' : 'false');
+				lockStyle(btn, {
+					outline: on ? '2px solid var(--text-normal)' : 'none',
+					'outline-offset': '2px',
+				});
+				lockStyle(tick, { display: on ? 'inline-flex' : 'none' });
+			}
+			if (autoBtn) {
+				autoBtn.toggleClass('is-selected', !custom);
+				autoBtn.setAttr('aria-pressed', custom ? 'false' : 'true');
+			}
+			if (customBtn) {
+				customBtn.toggleClass('is-selected', custom);
+				customBtn.setAttr('aria-pressed', custom ? 'true' : 'false');
+				if (customDot) customDot.style.background = custom ? cur : 'transparent';
+			}
+			setPanelOpen(custom);
+		};
+
+		// Sets a custom colour from anywhere (hex box, picker, quick pick, the Custom button).
+		const setColour = async (hex) => {
+			pendingCustom = false;
+			p.settings[key] = hex;
+			remember(hex);
+			if (text) {
+				text.setValue(hex);
+				text.inputEl.removeClass('nm-input-error');
+			}
+			if (picker) picker.setValue(hex);
+			markSelected();
+			await p.saveSettings();
+		};
+
+		const setAuto = async () => {
+			pendingCustom = false;
+			p.settings[key] = '';
+			if (text) {
+				text.setValue('');
+				text.inputEl.removeClass('nm-input-error');
+			}
+			markSelected();
+			await p.saveSettings();
+		};
+
+		const setting = new Setting(containerEl).setName(name).setDesc(desc);
+		setting.settingEl.addClass('nm-swatch-setting');
+		lockStyle(setting.settingEl, { 'flex-direction': 'column', 'align-items': 'stretch', gap: '8px' });
+		lockStyle(setting.controlEl, {
+			display: 'flex',
+			'flex-direction': 'column',
+			'align-items': 'stretch',
+			'justify-content': 'flex-start',
+			width: '100%',
+			gap: '12px',
+		});
+
+		// Auto / Custom switch.
+		const modes = setting.controlEl.createDiv({ cls: 'nm-colour-modes' });
+		autoBtn = modes.createEl('button', {
+			cls: 'nm-colour-mode',
+			attr: { type: 'button', 'aria-label': 'Follow the theme' },
+		});
+		autoBtn.createSpan({ text: 'Auto' });
+		setIcon(autoBtn.createSpan({ cls: 'nm-swatch-tick' }), 'check');
+		autoBtn.addEventListener('click', () => {
+			if (p.settings[key] || pendingCustom) setAuto();
+		});
+
+		customBtn = modes.createEl('button', {
+			cls: 'nm-colour-mode',
+			attr: { type: 'button', 'aria-label': 'Use a custom colour' },
+		});
+		customDot = customBtn.createSpan({ cls: 'nm-colour-dot' });
+		customBtn.createSpan({ text: 'Custom' });
+		setIcon(customBtn.createSpan({ cls: 'nm-swatch-tick' }), 'check');
+		customBtn.addEventListener('click', () => {
+			if (p.settings[key] || pendingCustom) return;
+			const last = p._lastCustomColour[key];
+			if (last) {
+				setColour(last); // going back to a custom colour you already chose
+			} else {
+				pendingCustom = true; // first time: an empty box waiting for a code
+				if (text) text.setValue('');
+				markSelected();
+			}
+		});
+
+		// Custom panel: it opens and closes with a slide.
+		panel = setting.controlEl.createDiv({ cls: 'nm-colour-panel' });
+		inner = panel.createDiv({ cls: 'nm-colour-panel-inner' });
+		const inputs = inner.createDiv({ cls: 'nm-colour-inputs' });
+
+		setting.addText((t) => {
+			text = t;
+			const el = t.inputEl;
+			el.addClass('nm-hex-input');
+			// Stop the keyboard from "helping": no suggestions, no auto-correct, no capitals.
+			el.setAttribute('autocomplete', 'off');
+			el.setAttribute('autocorrect', 'off');
+			el.setAttribute('autocapitalize', 'off');
+			el.setAttribute('spellcheck', 'false');
+			el.setAttribute('maxlength', '7');
+			el.setAttribute('enterkeyhint', 'done');
+			inputs.appendChild(el);
+
+			// Typing never rewrites what you typed. Only a complete 6-digit code is applied
+			// while typing; a short code like "cac" is left alone until you finish (blur / Enter).
+			t.setPlaceholder('Input hex code')
+				.setValue(p.settings[key] || '')
+				.onChange(async (v) => {
+					const raw = v.trim();
+					if (raw === '') {
+						el.removeClass('nm-input-error');
+						return; // an empty box while typing changes nothing; Auto is its own button
+					}
+					const body = raw.replace(/^#/, '');
+					if (!/^[0-9a-fA-F]*$/.test(body) || body.length > 6) {
+						el.addClass('nm-input-error');
+						return;
+					}
+					if (body.length === 6) {
+						await setColour('#' + body.toLowerCase());
+						return;
+					}
+					el.removeClass('nm-input-error'); // still typing
+				});
+
+			const finish = async () => {
+				const raw = el.value.trim();
+				if (raw === '') {
+					el.value = p.settings[key] || ''; // nothing typed: put the current colour back
+					el.removeClass('nm-input-error');
+					return;
+				}
+				const hex = normalizeHex(raw);
+				if (!hex) {
+					el.addClass('nm-input-error');
+					return;
+				}
+				el.value = hex; // 3-digit shorthand is expanded only now
+				await setColour(hex);
+			};
+			el.addEventListener('blur', finish);
+			el.addEventListener('keydown', (e) => {
+				if (e.key === 'Enter') {
+					e.preventDefault();
+					el.blur();
+				}
+			});
+		});
+
+		setting.addColorPicker((c) => {
+			picker = c;
+			c.setValue(p.settings[key] || p._lastCustomColour[key] || fallback).onChange(async (v) => {
+				await setColour(v);
+			});
+			inputs.appendChild(c.colorPickerEl);
+		});
+
+		// Quick picks inside the panel: tap a swatch to use that colour. Read from the live theme, so they follow it.
+		const addSwatch = (grid, hex, label) => {
+			const btn = grid.createEl('button', {
+				cls: 'nm-swatch',
+				attr: {
+					type: 'button',
+					'aria-label': label + ' ' + hex,
+					title: label + ' ' + hex,
+				},
+			});
+			// Fixed-size pill. Set inline (and !important) so theme or mobile button styles, or a stale
+			// stylesheet, cannot stretch it.
+			lockStyle(btn, {
+				display: 'inline-flex',
+				'align-items': 'center',
+				'justify-content': 'center',
+				'box-sizing': 'border-box',
+				flex: '0 0 auto',
+				width: '64px',
+				'min-width': '64px',
+				'max-width': '64px',
+				height: '36px',
+				margin: '0',
+				padding: '0',
+				'border-radius': '999px',
+				border: '1px solid var(--background-modifier-border)',
+				'box-shadow': 'none',
+				cursor: 'pointer',
+				'font-size': '12px',
+				'font-weight': '600',
+			});
+			return btn;
+		};
+
+		let groups = [];
+		try {
+			groups = collectSwatchGroups(inner);
+		} catch (e) {
+			console.error('My Note Minimap: could not read theme colours', e);
+		}
+
+		for (const g of groups) {
+			const group = inner.createDiv({ cls: 'nm-swatch-group' });
+			lockStyle(group, { width: '100%' });
+			const label = group.createDiv({ cls: 'nm-swatch-label', text: g.label });
+			lockStyle(label, { 'text-align': 'left', width: '100%', 'margin-bottom': '6px' });
+			const grid = group.createDiv({ cls: 'nm-swatch-grid' });
+			lockStyle(grid, {
+				display: 'flex',
+				'flex-flow': 'row wrap',
+				'justify-content': 'flex-start',
+				'align-items': 'center',
+				gap: '10px',
+				width: '100%',
+			});
+			for (const item of g.items) {
+				const btn = addSwatch(grid, item.hex, item.name);
+				lockStyle(btn, { background: item.hex, color: readableOn(item.hex) });
+				const tick = btn.createSpan({ cls: 'nm-swatch-tick' });
+				setIcon(tick, 'check');
+				btn.addEventListener('click', () => setColour(item.hex));
+				swatchButtons.push({ btn, hex: item.hex, tick });
+			}
+		}
+
+		markSelected();
+	}
+
+	renderExclusions(containerEl) {
+		const p = this.plugin;
+		const ex = new Setting(containerEl)
+			.setName('Exclusions')
+			.setDesc('Files or folders that should not show the bar.');
+		ex.settingEl.addClass('nm-exclusion-setting');
+
+		const wrap = ex.controlEl.createDiv({ cls: 'nm-exclusion-input-wrap nm-validation-relative' });
+		const input = wrap.createEl('input', {
+			type: 'text',
+			cls: 'nm-exclusion-input',
+			placeholder: 'Folder/Note.md',
+		});
+		let tip = null;
+		const clearError = () => {
+			input.removeClass('nm-input-error');
+			if (tip) {
+				tip.remove();
+				tip = null;
+			}
+		};
+		input.addEventListener('input', clearError);
+
+		const tags = ex.settingEl.createDiv({ cls: 'nm-exclusion-tags' });
+		const drawTags = () => {
+			tags.empty();
+			if (!p.settings.exclusions.length) {
+				tags.createDiv({ cls: 'nm-exclusion-empty', text: 'No exclusions.' });
+				return;
+			}
+			for (const path of p.settings.exclusions) {
+				const tag = tags.createDiv({ cls: 'nm-exclusion-tag' });
+				tag.createSpan({ cls: 'nm-exclusion-tag-text', text: path });
+				const rm = tag.createEl('button', { cls: 'nm-exclusion-tag-remove', text: '×' });
+				rm.addEventListener('click', async () => {
+					p.settings.exclusions = p.settings.exclusions.filter((x) => x !== path);
+					await p.saveSettings();
+					drawTags();
+				});
+			}
+		};
+
+		ex.addButton((b) =>
+			b.setButtonText('Add exclusion').onClick(async () => {
+				const v = input.value.trim();
+				if (!v) {
+					input.addClass('nm-input-error');
+					if (!tip) tip = wrap.createDiv({ cls: 'nm-validation-tooltip', text: 'Enter a file or folder path.' });
+					return;
+				}
+				if (!p.settings.exclusions.includes(v)) p.settings.exclusions.push(v);
+				input.value = '';
+				clearError();
+				await p.saveSettings();
+				drawTags();
+			})
+		);
+
+		drawTags();
+	}
+}
+
+NoteMinimapPlugin.classify = (text) => classify(text, 0).items;
+NoteMinimapPlugin.FullScreenGuard = FullScreenGuard;
+NoteMinimapPlugin.PageBookmarks = PageBookmarks;
+NoteMinimapPlugin.TabArrows = TabArrows;
+NoteMinimapPlugin.SearchFind = SearchFind;
+NoteMinimapPlugin.NoteZoom = NoteZoom;
+module.exports = NoteMinimapPlugin;
+
+/* nosourcemap */
+/* nosourcemap */
