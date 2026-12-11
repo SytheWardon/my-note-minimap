@@ -135,6 +135,10 @@ A quick tap on the search button in the bottom bar opens **Find** in the note yo
 
 It patches none of Obsidian's code. Turning it off (or the plugin off) gives the arrows, their labels and the tab button back to Obsidian exactly as they were, and nothing listens. If the separate *Tab Arrows* plugin is still on, disable it: with both on, each tap would be handled twice.
 
+## Settings search
+
+A search bar sits at the top of **Settings → My Note Minimap** and stays in view while you scroll. Type a word (or several) and only the settings whose name, description or section title contain all of them are shown, with the matches marked. Settings hidden inside a switched-off group are found too (the group opens for the search). *color* finds *colour*. **Esc** or the round **×** clears it.
+
 ## Page bookmarks
 
 **Settings → My Note Minimap → Page bookmarks** (on by default; turn it off and the search button works exactly as Obsidian made it, with nothing listening at all).
@@ -146,7 +150,7 @@ It patches none of Obsidian's code. Turning it off (or the plugin off) gives the
 
 A normal tap on the search button still opens Obsidian's quick switcher; only a long press is taken over, and the tap that ends it is cancelled so the quick switcher does not open too.
 
-- **Across tabs and notes.** A bookmark belongs to a note, not to a tab. Tapping one switches to the tab that already has that note open, or opens the note in the current tab, and moves to the bookmarked place. Bookmarks follow a note (or folder) when it is renamed or moved and are removed when it is deleted.
+- **Across tabs and notes.** A bookmark belongs to a note, not to a tab. Tapping one switches to the tab that already has that note open, or opens the note in the current tab, and moves to the bookmarked place. Bookmarks follow a note (or folder) when it is renamed or moved. When a note is deleted its bookmarks are hidden, not removed: they wait for **3 days** (change it under **Keep bookmarks of deleted notes**, from *Remove at once* to 30 days) and come back by themselves if a note with the same name returns. The bookmark list shows a quiet line about the ones being kept, with a **Remove** button.
 - **How the place is kept.** As the note's scroll position (a line number, the one Obsidian uses to jump to a heading), with the page and page count it had when saved, so rotating the phone does not move it. A large note that is still laying itself out when it opens is checked a few times and put back, until you touch the screen.
 - **Keyboard.** The name box (and the filter box) moves up out of the way of the on-screen keyboard on any device: it reads the keyboard from Obsidian's keyboard events, its keyboard height and the visual viewport, lifts only as much as needed, shortens itself if it is taller than the free space, and glides back when the keyboard goes.
 - **Commands** for the command palette (and desktop, which has no bottom bar): *Bookmark this page* and *Show page bookmarks*.
@@ -175,6 +179,22 @@ Nothing is sent about you or your notes. No analytics, no telemetry.
 
 Recent versions in short. Older notes are at the bottom.
 
+- **8.4.4:** With the Attachments filter focused (glowing), tapping the view switcher at the bottom, the list or a button no longer brings the keyboard back: the filter lets go of focus as soon as you touch anything outside it.
+- **8.4.3:** The Attachments list no longer shows rows through a gap above its filter (the filter is a fixed header and only the list scrolls), and its filter now has the same look and motion as the bookmarks and settings search: icon, result count, clear button, focus glow, highlighted matches, rows rising into place and a "no match" panel.
+- **8.4.2:** Opening Attachments is more robust (lazy tabs, no free sidebar tab) and says why in a notice if it cannot open. The Attachments settings have an Open button.
+- **8.4.1:** The "Attachment Settings Disabled" result shows a paperclip with a line through it.
+- **8.4.0:** The Attachments plugin is now part of this plugin, hidden until switched on. In Settings, type `/ attachment(s) enable` into the search box and press the keyboard's search key (`/ attachment(s) disable` switches it off again). While it is off there is no setting, command, ribbon icon or view for it.
+- **8.3.3:** Going to a bookmark no longer makes the keyboard pop up and drop. The list closes first, then the note opens without taking focus.
+- **8.3.2:** The highlight on matched words (settings search and bookmark filter) is now drawn in the theme's accent colour with a thin underline, so it shows in every theme, and it no longer spreads the letters apart.
+- **8.3.1:** The bookmark list's backdrop no longer blurs the note. It is a plain dim in your theme's colour (about 80%), and still fades in and out with the list.
+- **8.3.0:** The bookmark list opens over a frosted-glass backdrop: the note behind it is blurred and dimmed with your theme's colour so nothing can be read, and the backdrop fades in and out with the list. Phones without blur support get a stronger plain dim instead.
+- **8.2.0:** The bookmark list's filter now looks and behaves like the settings search: the same pill bar with a result count and clear button, the accent outline with a faint glow, matches marked, rows rising into place, and a proper "no match" message. Several words must all match (bookmark name or note name).
+- **8.1.5:** The line where the page is cut off above the pinned search bar is measured again whenever the screen or window changes size (turning the phone, folding or unfolding, resizing), so it stays right on foldables and tablets.
+- **8.1.4:** The settings search bar is now a full pill, to match the rounded cards of the settings page.
+- **8.1.3:** While the settings search bar is pinned, nothing shows between the settings header and the bar any more (the page is clipped above it), and the fade under the bar is longer and softer.
+- **8.1.2:** The settings search bar is no longer an overlay: it is the first row of the page and scrolls away with it. It only stays pinned at the top while you have something typed in it.
+- **8.1.1:** The settings search bar now matches the colour behind it (no lighter box around it), and its focus state is a thin accent outline with a faint glow instead of a thick ring.
+- **8.1.0:** A search bar at the top of the settings page. Bookmarks of a deleted note are now kept hidden for 3 days (adjustable, or off) and return if the note comes back under the same name, instead of vanishing at once. No `!important` anywhere in `styles.css`.
 - **8.0.0:** Clean-up release, no change in how anything looks or behaves. The two `!important` rules that had crept back into the rotation fix are gone (the rule now wins by selector specificity instead), so the style checker is clean again. Dead code removed: an unused slider "pop" animation (script and styles), two unused variables. The version number inside `main.js` (which was still 7.0.6) now matches the manifest again, as the update check requires.
 - **7.0.6:** Update check fixed. It was stuck on 7.0.3 and did not see newer versions. It now looks at every release and at the tags (not only the one GitHub marks "latest") and picks the highest version, so 7.0.4 and 7.0.5 are found; if a version has no release files, the update is read from the tag instead. Settings page simplified: every description is now one short line. The Rotation fix section above is rewritten to explain the glitch and each setting.
 - **7.0.3:** The page-bubble toggle can no longer leave "Page length" showing after it is switched off, and an off toggle in these settings always shows a visible knob. Style-checker warnings cleared: `clip-path` is replaced by paint containment, the two `!important` rules are gone (the script lifts a note's inline `max-width` off zoomed inline SVGs instead), and the four `:has()` selectors are replaced by classes the script adds to SVG drawings, which are tagged only when they appear (not by searching the whole note again), and not again on every pinch step.

@@ -2051,3 +2051,418 @@ body.nm-rgf-reveal .mobile-toolbar {
 		transition: none;
 	}
 }
+
+/* ---- Settings: search bar -----------------------------------------------------------------------------------------
+   Stays at the top while the list scrolls. Only one-shot transitions are used (no looping animation: a layer that keeps
+   animating made the area behind a modal's rounded corners flash on some phones). Colours come from the theme. */
+/* At rest the bar is simply the first row of the page and scrolls away with it. Only while something is typed does it
+   stay at the top, so the results can be scrolled with the search still in reach. */
+.nm-settings > .nm-sr {
+	padding: 6px 0 10px;
+}
+
+.nm-settings > .nm-sr.has-value {
+	position: sticky;
+	top: 0;
+	z-index: 4;
+	background: var(--nm-sr-bg, var(--background-primary));
+}
+
+/* A soft fade under the pinned bar, so rows slide beneath it instead of being cut off by a hard edge. */
+.nm-settings > .nm-sr.has-value::after {
+	content: "";
+	position: absolute;
+	left: 0;
+	right: 0;
+	top: 100%;
+	height: 28px;
+	background: linear-gradient(to bottom, var(--nm-sr-bg, var(--background-primary)) 0%, transparent 100%);
+	pointer-events: none;
+}
+
+.nm-sr-field {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-height: 52px;
+	padding: 0 8px 0 20px;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: 999px; /* a full pill, like the rounded cards of the page */
+	background: var(--background-secondary);
+	transition: border-color 220ms ease, box-shadow 320ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 220ms ease, transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+/* Focus: the accent outline stays, and a faint accent glow fades in around it. No thick ring. */
+.nm-sr-field:focus-within {
+	border-color: var(--interactive-accent);
+	transform: translateY(-1px);
+}
+
+@supports (color: color-mix(in srgb, red 50%, transparent)) {
+	.nm-sr-field:focus-within {
+		box-shadow: 0 6px 20px -8px color-mix(in srgb, var(--interactive-accent) 55%, transparent), 0 0 0 1px color-mix(in srgb, var(--interactive-accent) 22%, transparent);
+	}
+}
+
+.nm-sr-icon {
+	display: inline-flex;
+	flex: 0 0 auto;
+	color: var(--text-faint);
+	transition: color 160ms ease, transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.nm-sr-icon svg {
+	width: 18px;
+	height: 18px;
+	stroke-width: 2;
+}
+
+.nm-sr-field:focus-within .nm-sr-icon {
+	color: var(--interactive-accent);
+	transform: scale(1.08);
+}
+
+.nm-settings .nm-sr-input,
+.nm-bm-modal .nm-sr-input,
+.nm-att-view .nm-sr-input {
+	flex: 1 1 auto;
+	min-width: 0;
+	height: 50px;
+	padding: 0;
+	border: 0;
+	border-radius: 0;
+	background: transparent;
+	box-shadow: none;
+	color: var(--text-normal);
+	font-size: var(--font-ui-medium);
+}
+
+.nm-settings .nm-sr-input:focus,
+.nm-settings .nm-sr-input:focus-visible,
+.nm-bm-modal .nm-sr-input:focus,
+.nm-bm-modal .nm-sr-input:focus-visible,
+.nm-att-view .nm-sr-input:focus,
+.nm-att-view .nm-sr-input:focus-visible {
+	border: 0;
+	box-shadow: none;
+	outline: none;
+}
+
+.nm-sr-count {
+	flex: 0 0 auto;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+	opacity: 0;
+	transform: translateX(6px);
+	transition: opacity 180ms ease, transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.nm-sr.has-value .nm-sr-count {
+	opacity: 1;
+	transform: none;
+}
+
+.nm-settings .nm-sr-clear,
+.nm-bm-modal .nm-sr-clear,
+.nm-att-view .nm-sr-clear {
+	display: inline-flex;
+	flex: 0 0 auto;
+	align-items: center;
+	justify-content: center;
+	width: 36px;
+	height: 36px;
+	padding: 0;
+	border: 0;
+	border-radius: 50%;
+	background: var(--background-modifier-hover);
+	box-shadow: none;
+	color: var(--text-muted);
+	cursor: pointer;
+	opacity: 0;
+	transform: scale(0.5) rotate(-90deg);
+	pointer-events: none;
+	transition: opacity 160ms ease, transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 120ms ease, color 120ms ease;
+}
+
+.nm-sr.has-value .nm-sr-clear {
+	opacity: 1;
+	transform: none;
+	pointer-events: auto;
+}
+
+.nm-sr.has-value .nm-sr-clear:hover,
+.nm-sr.has-value .nm-sr-clear:active {
+	background: var(--background-modifier-active-hover);
+	color: var(--text-normal);
+}
+
+.nm-sr-clear svg {
+	width: 16px;
+	height: 16px;
+}
+
+/* Rows taken out by the search. The extra classes keep this ahead of the app's own row rules. */
+.nm-settings .setting-item.nm-sr-hide,
+.nm-settings .nm-sr-hide {
+	display: none;
+}
+
+/* While searching, a folded group that holds a hit is shown, and the explanatory paragraphs stay out of the results. */
+.nm-settings.nm-searching .nm-collapse.nm-collapsed.nm-sr-open {
+	display: block;
+}
+
+.nm-settings.nm-searching > p,
+.nm-settings.nm-searching .nm-collapse-inner > p {
+	display: none;
+}
+
+/* The matched words. The colour no longer depends on a theme variable (some themes leave it empty, and the highlight then
+   vanished): it is the theme's accent colour, softly filled, with a thin line under it. The fill is drawn outward with a
+   shadow, so the letters do not move apart. */
+.nm-settings .nm-sr-mark,
+.nm-bm-modal .nm-sr-mark,
+.nm-att-view .nm-sr-mark {
+	padding: 0;
+	border-radius: 3px;
+	background-color: rgba(255, 196, 0, 0.4);
+	box-shadow: 0 0 0 2px rgba(255, 196, 0, 0.4), inset 0 -2px 0 rgba(255, 196, 0, 0.9);
+	color: inherit;
+}
+
+@supports (color: color-mix(in srgb, red 50%, transparent)) {
+	.nm-settings .nm-sr-mark,
+	.nm-bm-modal .nm-sr-mark,
+	.nm-att-view .nm-sr-mark {
+		background-color: color-mix(in srgb, var(--interactive-accent) 38%, transparent);
+		box-shadow: 0 0 0 2px color-mix(in srgb, var(--interactive-accent) 38%, transparent), inset 0 -2px 0 var(--interactive-accent);
+	}
+}
+
+.nm-sr-empty {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 6px;
+	padding: 40px 16px 24px;
+	text-align: center;
+}
+
+.nm-sr-empty.nm-hidden {
+	display: none;
+}
+
+.nm-sr-empty-art {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	width: 64px;
+	height: 64px;
+	margin-bottom: 6px;
+	border-radius: 50%;
+	background: var(--background-secondary);
+	color: var(--text-faint);
+}
+
+.nm-sr-empty-art svg {
+	width: 28px;
+	height: 28px;
+	stroke-width: 1.75;
+}
+
+.nm-sr-empty-title {
+	color: var(--text-normal);
+	font-weight: var(--font-semibold);
+	overflow-wrap: anywhere;
+}
+
+.nm-sr-empty-hint {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.nm-sr-field,
+	.nm-sr-field:focus-within,
+	.nm-sr-icon,
+	.nm-sr-count,
+	.nm-settings .nm-sr-clear,
+	.nm-bm-modal .nm-sr-clear,
+	.nm-att-view .nm-sr-clear {
+		transition: none;
+	}
+}
+
+/* ---- Bookmarks: note about bookmarks of deleted notes that are being kept ---- */
+.nm-bm-modal .nm-bm-kept {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-top: 12px;
+	padding: 8px 10px;
+	border-radius: 10px;
+	background: var(--background-secondary);
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+}
+
+.nm-bm-modal .nm-bm-kept-icon {
+	display: inline-flex;
+	flex: 0 0 auto;
+}
+
+.nm-bm-modal .nm-bm-kept-icon svg {
+	width: 16px;
+	height: 16px;
+}
+
+.nm-bm-modal .nm-bm-kept-text {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+
+.nm-bm-modal .nm-bm-kept-btn {
+	flex: 0 0 auto;
+	height: 28px;
+	padding: 0 10px;
+	font-size: var(--font-ui-smaller);
+}
+
+/* While the search bar is pinned, the settings page is clipped above it, so nothing shows between the settings header
+   (back button, title, close button) and the bar. */
+.nm-sr-clip {
+	clip-path: inset(var(--nm-sr-clip, 0px) 0 0 0);
+}
+
+/* ---- Bookmarks list: the filter uses the settings search bar's look ---- */
+.nm-bm-modal .nm-bm-sr {
+	padding: 0 0 12px;
+}
+
+.nm-bm-modal .nm-sr-empty {
+	padding: 28px 12px 16px;
+}
+
+/* ---- Bookmarks list: dimmed backdrop -------------------------------------------------------------------------------
+   The note behind the list is dimmed with the theme's own page colour (no blur), so it stays calm and mostly out of sight.
+   Where colour mixing is not supported, a plain dark dim is used instead. */
+.modal-container.nm-bm-glass .modal-bg {
+	background-color: rgba(0, 0, 0, 0.78);
+	opacity: 1;
+}
+
+@supports (color: color-mix(in srgb, red 50%, transparent)) {
+	.modal-container.nm-bm-glass .modal-bg {
+		background-color: color-mix(in srgb, var(--background-primary) 80%, transparent);
+	}
+}
+
+/* Attachments (hidden until switched on from the settings search) */
+.nm-sr-empty.nm-sr-status .nm-sr-empty-art {
+	color: var(--interactive-accent);
+}
+
+.workspace-leaf-content .view-content.nm-att-view {
+	display: flex;
+	flex-direction: column;
+	height: 100%;
+	padding: 0;
+	overflow: hidden; /* only the list below the header scrolls, so nothing can show in a gap around the header */
+}
+
+.nm-att-view .nm-att-header {
+	display: flex;
+	flex: 0 0 auto;
+	align-items: center;
+	gap: 4px;
+	padding: 8px 8px 8px;
+}
+.nm-att-view .nm-att-sr {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+.nm-att-view .nm-att-tree {
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow-y: auto;
+	padding: 4px 8px 48px;
+}
+.nm-att-view .nm-sr-empty {
+	padding: 28px 12px 16px;
+}
+.nm-att-empty {
+	padding: 16px 8px;
+	color: var(--text-faint);
+}
+
+.nm-att-row {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-height: 28px;
+	padding: 0 8px;
+	border-radius: var(--radius-s);
+	cursor: pointer;
+	color: var(--nav-item-color, var(--text-muted));
+}
+.nm-att-row:hover {
+	background: var(--nav-item-background-hover, var(--background-modifier-hover));
+	color: var(--nav-item-color-hover, var(--text-normal));
+}
+.nm-att-row.is-active {
+	background: var(--nav-item-background-active, var(--background-modifier-hover));
+	color: var(--nav-item-color-active, var(--text-normal));
+}
+
+.nm-att-chevron {
+	flex: none;
+	display: inline-flex;
+	width: 16px;
+	height: 16px;
+	align-items: center;
+	justify-content: center;
+	transition: transform 0.1s;
+}
+.nm-att-chevron svg {
+	width: 12px;
+	height: 12px;
+}
+.nm-att-folder.is-expanded > .nm-att-folder-row .nm-att-chevron {
+	transform: rotate(90deg);
+}
+.nm-att-folder:not(.is-expanded) > .nm-att-children {
+	display: none;
+}
+.nm-att-children {
+	margin-inline-start: 15px;
+	border-inline-start: 1px solid var(--background-modifier-border);
+}
+
+.nm-att-name {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.nm-att-badge {
+	flex: none;
+	font-size: var(--font-ui-smaller);
+	font-weight: 600;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: var(--text-accent);
+	opacity: 0.85;
+}
+.nm-att-count {
+	flex: none;
+	font-size: var(--font-ui-smaller);
+	color: var(--text-faint);
+}
+
+body.is-mobile .nm-att-row {
+	min-height: 40px;
+	font-size: var(--font-ui-medium);
+}

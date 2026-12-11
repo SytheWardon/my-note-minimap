@@ -1,6 +1,6 @@
 {
   "name": "my-note-minimap",
-  "version": "8.0.0",
+  "version": "8.4.4",
   "description": "Adds a colour-coded minimap beside each markdown note, with click-and-drag navigation.",
   "main": "main.js",
   "author": "Khalid",

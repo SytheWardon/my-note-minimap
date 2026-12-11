@@ -1,7 +1,7 @@
 'use strict';
 
 const obsidian = require('obsidian');
-const { Plugin, MarkdownView, PluginSettingTab, Setting, Platform, Notice, Modal, Menu, TFile, debounce, setIcon, requestUrl } = obsidian;
+const { Plugin, MarkdownView, PluginSettingTab, Setting, Platform, Notice, Modal, Menu, TFile, TFolder, ItemView, debounce, setIcon, requestUrl } = obsidian;
 
 // Obsidian's own setting for the pull-down Quick Action (Settings > Interface > Configure mobile Quick Action; older
 // versions had it under Settings > Mobile).
@@ -28,7 +28,7 @@ const UPDATE_EVERY_MS = 24 * 60 * 60 * 1000; // the automatic check runs at most
 // The version of this code. It travels inside main.js, so it is always the version that is actually running (Obsidian
 // only reads manifest.json at start-up, and reading it from disk ourselves caused a hitch). Keep it equal to the
 // version in manifest.json; the release workflow refuses to publish if they differ.
-const PLUGIN_VERSION = '8.0.0';
+const PLUGIN_VERSION = '8.4.4';
 
 // 1 if version a is newer than b, -1 if older, 0 if the same ("1.2.3" style, a leading "v" is ignored).
 function cmpVer(a, b) {
@@ -122,8 +122,15 @@ const DEFAULTS = {
 	rgfSettleMs: 160, // ms the screen size must stay unchanged before the layout is released
 	rgfHide: true, // paint a clean background instead of the half-resized frames while turning
 	rgfRestore: true, // keep the same line at the top of the note after turning
+	// Attachments: hidden until switched on by typing "/ attachment(s) enable" into the settings search (see AttachmentsFeature).
+	attOn: false,
+	attExpanded: [], // folders left open in the Attachments view
+	attIgnored: 'canvas, base', // file types left out of the Attachments view (they stay visible in Files)
+	attHideEmpty: true, // leave out folders that hold no attachments
+	attHideInExplorer: true, // keep attachments out of the Files explorer
 	bookmarksOn: true, // long-press the search button: bookmark this page / list of bookmarks
-	bookmarks: [], // { id, path, name, line, page, total, t }
+	bookmarks: [], // { id, path, name, line, page, total, t, del }  (del: when the note was deleted; kept for a while, see bookmarkKeepDays)
+	bookmarkKeepDays: 3, // days the bookmarks of a deleted note are kept in case the note comes back (0 = remove at once)
 };
 
 // The minimap's own edge gap when you have not set one: about where the header's buttons end on a phone, so the
@@ -1180,13 +1187,17 @@ class FullScreenGuard {
 //     plus the page and page count it had then. Going there uses Obsidian's own way of moving to a place
 //     (openFile with a scroll state, or setEphemeralState), the same one links and history use.
 //   - bookmarks belong to notes, not to tabs: tapping one switches to the tab that already has that note open, or
-//     opens the note in the current tab. They follow a note when it is renamed or moved, and go when it is deleted.
+//     opens the note in the current tab. They follow a note when it is renamed or moved. When the note is deleted they are put aside, hidden, for a few
+//     days (Settings > Keep bookmarks of deleted notes, 3 days by default) and come back by themselves if a note with
+//     that path appears again (a newer version put back under the same name); after that time they are removed.
 // Everything is off (no listeners at all) while Settings > Page bookmarks is off.
 // ---------------------------------------------------------------------------------------------------------------
 const BM_HOLD_MS = 480; // how long the search button is held before the menu opens
 const BM_MOVE_PX = 20; // moving the finger further than this is a swipe, not a hold (a thumb on a small screen drifts a little)
 const BM_SLOP_UP = 22; // px: a press this far above the search button still counts as on it
 const BM_SLOP_SIDE = 10; // px: and this far to either side (never into a neighbouring button)
+const BM_DAY_MS = 24 * 60 * 60 * 1000;
+const BM_PURGE_EVERY_MS = 60 * 60 * 1000; // how often kept bookmarks of deleted notes are checked for expiry
 
 // ---------------------------------------------------------------------------------------------------------------
 // Keeping a pop-up clear of the on-screen keyboard
@@ -1412,6 +1423,49 @@ class BookmarkNameModal extends Modal {
 	}
 }
 
+// Wraps the searched words in <mark>, only where the element holds nothing but plain text (shared by the settings search
+// and the bookmark filter).
+function markWords(el, words) {
+	if (!el || !words || !words.length) return;
+	for (const n of Array.from(el.childNodes)) if (n.nodeType !== 3) return;
+	const text = el.textContent || '';
+	const low = text.toLowerCase();
+	const spans = [];
+	for (const w of words) {
+		if (!w) continue;
+		let i = low.indexOf(w);
+		while (i !== -1) {
+			spans.push([i, i + w.length]);
+			i = low.indexOf(w, i + w.length);
+		}
+	}
+	if (!spans.length) return;
+	spans.sort((a, b) => a[0] - b[0]);
+	const merged = [];
+	for (const sp of spans) {
+		const last = merged[merged.length - 1];
+		if (last && sp[0] <= last[1]) last[1] = Math.max(last[1], sp[1]);
+		else merged.push([sp[0], sp[1]]);
+	}
+	const frag = document.createDocumentFragment();
+	let pos = 0;
+	for (const [a, b] of merged) {
+		if (a > pos) frag.appendChild(document.createTextNode(text.slice(pos, a)));
+		const m = document.createElement('mark');
+		m.className = 'nm-sr-mark';
+		m.textContent = text.slice(a, b);
+		frag.appendChild(m);
+		pos = b;
+	}
+	if (pos < text.length) frag.appendChild(document.createTextNode(text.slice(pos)));
+	el.empty();
+	el.appendChild(frag);
+}
+
+function prefersReducedMotion() {
+	return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+}
+
 class BookmarksModal extends Modal {
 	constructor(app, bm) {
 		super(app);
@@ -1424,6 +1478,13 @@ class BookmarksModal extends Modal {
 		this.lift.start();
 		this.titleEl.setText('Page bookmarks');
 		this.contentEl.addClass('nm-bm-modal');
+		// A dimmed backdrop behind the list, in the theme's page colour (see .nm-bm-glass).
+		// The backdrop fades in with the list.
+		this.containerEl.addClass('nm-bm-glass');
+		const bg = this.containerEl.querySelector('.modal-bg');
+		if (bg && bg.animate && !prefersReducedMotion()) {
+			bg.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 240, easing: 'ease-out', fill: 'backwards' });
+		}
 		this.render();
 	}
 
@@ -1432,38 +1493,142 @@ class BookmarksModal extends Modal {
 		this.contentEl.empty();
 	}
 
+	// The list and its backdrop fade out together (a short fade), then the pop-up really closes. Whatever happens to the
+	// animation, the pop-up is closed shortly after, so it can never get stuck open.
+	// `after` (optional) runs once the list is really gone, so whatever follows (going to a bookmark) never overlaps the
+	// closing, which is what raised and dropped the keyboard.
+	close(after) {
+		if (this._closing) return;
+		const run = typeof after === 'function' ? after : null;
+		const el = this.containerEl;
+		if (!el || !el.animate || prefersReducedMotion()) {
+			this._closing = true;
+			super.close();
+			if (run) window.setTimeout(run, 0);
+			return;
+		}
+		this._closing = true;
+		let done = false;
+		const finish = () => {
+			if (done) return;
+			done = true;
+			super.close();
+			if (run) window.setTimeout(run, 0);
+		};
+		try {
+			const a = el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 150, easing: 'ease-in', fill: 'forwards' });
+			a.onfinish = finish;
+		} catch (e) {
+			finish();
+		}
+		window.setTimeout(finish, 260);
+	}
+
 	render() {
 		const c = this.contentEl;
 		c.empty();
 		const all = this.bm.list;
 		if (!all.length) {
+			this.keptNote(c);
 			c.createDiv({ cls: 'nm-bm-empty', text: 'No bookmarks yet. Long-press the search button and choose "Bookmark this page".' });
 			return;
 		}
-		if (all.length > 8) {
-			const box = c.createEl('input', { type: 'text', cls: 'nm-bm-input nm-bm-filter' });
-			box.setAttribute('placeholder', 'Filter bookmarks');
-			box.value = this.filter;
-			box.addEventListener('input', () => {
-				this.filter = box.value;
-				this.renderList(listEl);
-			});
-		}
+		this.sr = null;
+		if (all.length > 8) this.mountFilter(c, () => listEl);
 		const listEl = c.createDiv({ cls: 'nm-bm-list' });
-		this.renderList(listEl);
+		this.renderList(listEl, false);
+		this.keptNote(c);
 	}
 
-	renderList(listEl) {
+	// The same search bar as the settings page: a pill with a search icon, a result count and a clear button, the accent
+	// outline with a faint glow on focus, matches marked, and the rows rising into place after each change.
+	mountFilter(c, getList) {
+		const bar = c.createDiv({ cls: 'nm-sr nm-bm-sr' });
+		const field = bar.createDiv({ cls: 'nm-sr-field' });
+		setIcon(field.createSpan({ cls: 'nm-sr-icon' }), 'search');
+		const input = field.createEl('input', {
+			cls: 'nm-sr-input',
+			type: 'text',
+			attr: { placeholder: 'Filter bookmarks', 'aria-label': 'Filter bookmarks', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', enterkeyhint: 'search' },
+		});
+		input.value = this.filter;
+		const count = field.createSpan({ cls: 'nm-sr-count', attr: { 'aria-live': 'polite' } });
+		const clear = field.createEl('button', { cls: 'nm-sr-clear', attr: { type: 'button', 'aria-label': 'Clear filter' } });
+		setIcon(clear, 'x');
+		bar.toggleClass('has-value', input.value.length > 0);
+		this.sr = { bar, input, count };
+		const apply = () => {
+			this.filter = input.value;
+			bar.toggleClass('has-value', input.value.length > 0);
+			const list = getList();
+			this.renderList(list, true);
+			list.scrollTop = 0;
+		};
+		input.addEventListener('input', apply);
+		clear.addEventListener('click', () => {
+			input.value = '';
+			apply();
+			input.focus();
+		});
+		input.addEventListener('keydown', (e) => {
+			if (e.key === 'Escape' && input.value) {
+				e.preventDefault();
+				e.stopPropagation(); // clears the filter first, instead of closing the list
+				input.value = '';
+				apply();
+			} else if (e.key === 'Enter') {
+				e.preventDefault();
+				input.blur(); // puts the keyboard away so the list can be scrolled
+			}
+		});
+		if (!prefersReducedMotion() && bar.animate) {
+			bar.animate([{ opacity: 0, transform: 'translateY(-8px)' }, { opacity: 1, transform: 'translateY(0)' }], { duration: 320, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'backwards' });
+		}
+	}
+
+	// A quiet line for the bookmarks of deleted notes that are being kept: they are hidden, and come back if the note does.
+	keptNote(c) {
+		const kept = this.bm.kept;
+		if (!kept.length) return;
+		const ms = this.bm.keepMs();
+		const first = Math.min(...kept.map((b) => b.del + ms));
+		const row = c.createDiv({ cls: 'nm-bm-kept' });
+		setIcon(row.createSpan({ cls: 'nm-bm-kept-icon' }), 'clock');
+		const when = new Date(first).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+		row.createSpan({ cls: 'nm-bm-kept-text', text: kept.length + (kept.length === 1 ? ' bookmark' : ' bookmarks') + ' of deleted notes kept until ' + when + '. They return if the note comes back.' });
+		const btn = row.createEl('button', { cls: 'nm-bm-kept-btn', text: 'Remove', attr: { type: 'button' } });
+		btn.addEventListener('click', () => {
+			this.bm.forgetKept();
+			this.render();
+		});
+	}
+
+	renderList(listEl, animate) {
 		listEl.empty();
-		const q = this.filter.trim().toLowerCase();
+		const words = this.filter.trim().toLowerCase().split(/\s+/).filter(Boolean);
+		this.words = words;
 		const here = this.bm.activePath();
-		const match = (b) => !q || b.name.toLowerCase().includes(q) || this.bm.noteName(b).toLowerCase().includes(q);
+		const match = (b) => {
+			if (!words.length) return true;
+			const hay = (b.name + ' ' + this.bm.noteName(b)).toLowerCase();
+			return words.every((w) => hay.includes(w));
+		};
 		const mine = this.bm.list.filter((b) => b.path === here && match(b)).sort((a, b) => a.line - b.line);
 		const other = this.bm.list
 			.filter((b) => b.path !== here && match(b))
 			.sort((a, b) => this.bm.noteName(a).localeCompare(this.bm.noteName(b)) || a.line - b.line);
-		if (!mine.length && !other.length) {
-			listEl.createDiv({ cls: 'nm-bm-empty', text: 'Nothing matches.' });
+		const total = mine.length + other.length;
+		if (this.sr) this.sr.count.setText(words.length ? (total === 1 ? '1 result' : total + ' results') : '');
+		if (!total) {
+			const empty = listEl.createDiv({ cls: 'nm-sr-empty' });
+			const art = empty.createDiv({ cls: 'nm-sr-empty-art' });
+			const gi = typeof obsidian.getIcon === 'function' ? obsidian.getIcon('search-x') : null;
+			setIcon(art, gi ? 'search-x' : 'search');
+			empty.createDiv({ cls: 'nm-sr-empty-title', text: 'No bookmarks match \u201c' + this.filter.trim() + '\u201d' });
+			empty.createDiv({ cls: 'nm-sr-empty-hint', text: 'Try a shorter or different word.' });
+			if (animate && !prefersReducedMotion() && empty.animate) {
+				empty.animate([{ opacity: 0, transform: 'translateY(10px) scale(0.98)' }, { opacity: 1, transform: 'translateY(0) scale(1)' }], { duration: 300, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'backwards' });
+			}
 			return;
 		}
 		if (mine.length) {
@@ -1474,6 +1639,19 @@ class BookmarksModal extends Modal {
 			if (mine.length) listEl.createDiv({ cls: 'nm-bm-head', text: 'Other notes' });
 			for (const b of other) this.row(listEl, b, true);
 		}
+		// Rows rise into place one after another after a change (a short, single motion, never a loop).
+		if (animate && !prefersReducedMotion()) {
+			let i = 0;
+			for (const el of Array.from(listEl.children)) {
+				if (!el.animate) continue;
+				el.animate([{ opacity: 0, transform: 'translateY(10px)' }, { opacity: 1, transform: 'translateY(0)' }], {
+					duration: 260,
+					delay: Math.min(i++, 8) * 30,
+					easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)',
+					fill: 'backwards',
+				});
+			}
+		}
 	}
 
 	row(parent, b, showNote) {
@@ -1482,12 +1660,15 @@ class BookmarksModal extends Modal {
 		const ic = main.createSpan({ cls: 'nm-bm-icon' });
 		setIcon(ic, 'bookmark');
 		const txt = main.createDiv({ cls: 'nm-bm-text' });
-		txt.createDiv({ cls: 'nm-bm-name', text: b.name });
+		const nameEl = txt.createDiv({ cls: 'nm-bm-name', text: b.name });
+		markWords(nameEl, this.words);
 		const sub = (showNote ? this.bm.noteName(b) + ' \u00b7 ' : '') + (b.page ? 'Page ' + b.page + (b.total ? ' of ' + b.total : '') : 'Saved place');
-		txt.createDiv({ cls: 'nm-bm-note', text: sub });
+		const noteEl = txt.createDiv({ cls: 'nm-bm-note', text: sub });
+		markWords(noteEl, this.words);
 		main.addEventListener('click', () => {
-			this.close();
-			this.bm.go(b);
+			// Put the keyboard away (the filter box may hold it), then go only once the list has closed.
+			this.bm.blurTyping();
+			this.close(() => this.bm.go(b));
 		});
 		const edit = row.createEl('button', { cls: 'nm-bm-btn clickable-icon', attr: { 'aria-label': 'Rename' } });
 		setIcon(edit, 'pencil');
@@ -1632,12 +1813,24 @@ class PageBookmarks {
 		this.hold = null;
 		this.eating = false; // the click that follows a long press is to be swallowed
 		this.cleanups = new Set(); // follow-up checks still running after going to a bookmark
+		this.purgeTimer = 0;
 	}
 
-	get list() {
+	// Every stored bookmark, including those of deleted notes that are being kept for a while.
+	get all() {
 		const s = this.plugin.settings;
 		if (!Array.isArray(s.bookmarks)) s.bookmarks = [];
 		return s.bookmarks;
+	}
+
+	// The bookmarks that can be shown and used: those whose note exists. (A fresh array: change the stored list through all.)
+	get list() {
+		return this.all.filter((b) => typeof b.del !== 'number');
+	}
+
+	// The bookmarks put aside because their note was deleted.
+	get kept() {
+		return this.all.filter((b) => typeof b.del === 'number');
 	}
 
 	wanted() {
@@ -1708,12 +1901,18 @@ class PageBookmarks {
 		const vault = this.app.vault;
 		this.refs.push([vault, vault.on('rename', (f, old) => this.renamed(f, old))]);
 		this.refs.push([vault, vault.on('delete', (f) => this.deleted(f))]);
+		this.refs.push([vault, vault.on('create', (f) => this.created(f))]);
+		// Bookmarks of notes that went while nothing was listening (or that a sync has not brought yet) are put aside, not lost.
+		this.reconcile();
+		this.purgeTimer = window.setInterval(() => this.purge(), BM_PURGE_EVERY_MS);
 	}
 
 	stop() {
 		if (!this.on) return;
 		this.on = false;
 		this.cancel();
+		if (this.purgeTimer) window.clearInterval(this.purgeTimer);
+		this.purgeTimer = 0;
 		this.eating = false;
 		for (const f of Array.from(this.cleanups)) f(); // no follow-up check outlives the feature
 		for (const off of this.offs.splice(0)) off();
@@ -1804,7 +2003,7 @@ class PageBookmarks {
 				if (same) {
 					same.name = name;
 				} else {
-					this.list.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), path: here.path, name, line: here.line, page: here.page, total: here.total, t: Date.now() });
+					this.all.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), path: here.path, name, line: here.line, page: here.page, total: here.total, t: Date.now() });
 				}
 				this.changed();
 				new Notice(same ? 'Bookmark updated.' : 'Bookmarked: ' + name);
@@ -1882,10 +2081,12 @@ class PageBookmarks {
 			if (leaf) {
 				// Already open in a tab: switch to that tab.
 				if (typeof ws.revealLeaf === 'function') await ws.revealLeaf(leaf);
-				ws.setActiveLeaf(leaf, { focus: true });
+				// No focus: focusing the editor is what raises the phone keyboard. A tap in the note brings it up as usual.
+				ws.setActiveLeaf(leaf, { focus: false });
 			} else {
 				leaf = ws.getLeaf(false); // this tab
-				await leaf.openFile(file, { eState: { scroll: b.line }, active: true });
+				await leaf.openFile(file, { eState: { scroll: b.line }, active: false });
+				ws.setActiveLeaf(leaf, { focus: false });
 			}
 		} catch (e) {
 			new Notice('Could not open that bookmark.');
@@ -1915,6 +2116,7 @@ class PageBookmarks {
 		};
 		set();
 		let touched = false;
+		this.blurTyping(); // an editor that took focus on its own would raise the keyboard
 		const stop = () => {
 			touched = true;
 			unquiet(); // the reader's own scrolling is Obsidian's again from the first touch
@@ -1924,6 +2126,7 @@ class PageBookmarks {
 		const timers = [250, 700, 1500, 3000].map((ms) =>
 			window.setTimeout(() => {
 				if (touched || this.plugin._unloaded) return;
+				this.blurTyping();
 				let cur = null;
 				try {
 					cur = view.currentMode.getScroll();
@@ -1943,6 +2146,19 @@ class PageBookmarks {
 		};
 		const endT = window.setTimeout(done, 3300);
 		this.cleanups.add(done);
+	}
+
+	// Takes focus off a text box or the editor, which puts the phone keyboard away. Only a text field that is focused is
+	// touched, so nothing else changes.
+	blurTyping() {
+		try {
+			const a = document.activeElement;
+			if (!a || a === document.body || typeof a.blur !== 'function') return;
+			const tag = a.tagName;
+			if (tag === 'INPUT' || tag === 'TEXTAREA' || a.isContentEditable) a.blur();
+		} catch (e) {
+			/* leave the focus alone */
+		}
 	}
 
 	// Makes Obsidian's hide-on-scroll for the bars (mobileNavbar.onScroll) ignore scrolling until the returned function is
@@ -1990,14 +2206,42 @@ class PageBookmarks {
 	}
 
 	remove(b) {
-		const i = this.list.indexOf(b);
-		if (i >= 0) this.list.splice(i, 1);
+		const all = this.all;
+		const i = all.indexOf(b);
+		if (i >= 0) all.splice(i, 1);
+		this.changed();
+	}
+
+	// How long the bookmarks of a deleted note are kept (ms). 0 = not at all.
+	keepMs() {
+		const d = Number(this.plugin.settings.bookmarkKeepDays);
+		return (Number.isFinite(d) && d >= 0 ? d : 3) * BM_DAY_MS;
+	}
+
+	// Removes the kept bookmarks whose time has run out. Returns true when any went.
+	purge(now) {
+		const t = typeof now === 'number' ? now : Date.now();
+		const keep = this.keepMs();
+		const all = this.all;
+		const left = all.filter((b) => !(typeof b.del === 'number' && t - b.del >= keep));
+		if (left.length === all.length) return false;
+		this.plugin.settings.bookmarks = left;
+		this.changed();
+		return true;
+	}
+
+	// Removes every kept bookmark now (the button under the list).
+	forgetKept() {
+		const left = this.all.filter((b) => typeof b.del !== 'number');
+		if (left.length === this.all.length) return;
+		this.plugin.settings.bookmarks = left;
 		this.changed();
 	}
 
 	renamed(file, oldPath) {
 		let any = false;
-		for (const b of this.list) {
+		for (const b of this.all) {
+			if (typeof b.del === 'number') continue; // a deleted note's bookmark has no note to follow
 			if (b.path === oldPath) {
 				b.path = file.path;
 				any = true;
@@ -2006,16 +2250,73 @@ class PageBookmarks {
 				any = true;
 			}
 		}
+		// A note moved or renamed onto the path of a deleted one is that note's newer version: its bookmarks come back too.
+		if (this.revive(file.path, !(file instanceof TFile))) any = true;
 		if (any) this.changed();
 	}
 
+	// The note (or folder) is gone: its bookmarks are put aside with the time, and only removed once the keeping time is over.
 	deleted(file) {
-		const n = this.list.length;
-		const keep = this.list.filter((b) => b.path !== file.path && !b.path.startsWith(file.path + '/'));
-		if (keep.length !== n) {
-			this.plugin.settings.bookmarks = keep;
-			this.changed();
+		const now = Date.now();
+		let any = false;
+		for (const b of this.all) {
+			if (typeof b.del === 'number') continue; // already put aside, keep its first time
+			if (b.path === file.path || b.path.startsWith(file.path + '/')) {
+				b.del = now;
+				any = true;
+			}
 		}
+		if (!any) return;
+		this.purge(now); // with "remove at once" they go right here
+		this.changed();
+	}
+
+	created(file) {
+		if (file instanceof TFile && this.revive(file.path, false)) this.changed();
+	}
+
+	// Brings back the bookmarks put aside for this path (for a folder: for the notes inside it), but only for notes that
+	// really exist again. Returns true when any came back.
+	revive(path, folder) {
+		let any = false;
+		for (const b of this.all) {
+			if (typeof b.del !== 'number') continue;
+			if (b.path !== path && !(folder && b.path.startsWith(path + '/'))) continue;
+			if (!(this.app.vault.getAbstractFileByPath(b.path) instanceof TFile)) continue;
+			delete b.del;
+			any = true;
+		}
+		return any;
+	}
+
+	// Matches the list with the vault: a kept bookmark whose note is there again comes back, a bookmark whose note is missing
+	// (deleted while the plugin was off, or not yet delivered by a sync) is put aside, and expired ones are removed.
+	async reconcile() {
+		const vault = this.app.vault;
+		let any = false;
+		for (const b of this.all.slice()) {
+			if (!b || typeof b.path !== 'string') continue;
+			const here = vault.getAbstractFileByPath(b.path) instanceof TFile;
+			if (typeof b.del === 'number') {
+				if (here) {
+					delete b.del;
+					any = true;
+				}
+			} else if (!here) {
+				let real = true; // when it cannot be told, leave the bookmark alone
+				try {
+					real = await vault.adapter.exists(b.path);
+				} catch (e) {
+					real = true;
+				}
+				if (!real && typeof b.del !== 'number') {
+					b.del = Date.now();
+					any = true;
+				}
+			}
+		}
+		if (this.purge()) any = true;
+		if (any) this.changed();
 	}
 }
 
@@ -3370,6 +3671,499 @@ class RotationFix {
 	}
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Attachments (hidden until it is switched on)
+//
+// A sidebar view that lists every non-Markdown file in the vault as a collapsible folder tree, and (optionally) keeps
+// those files out of the Files explorer. This part of the plugin is invisible by default: it has no settings, no
+// command, no ribbon icon and no view. It is switched on and off by typing a command into the settings search:
+//     / attachment(s) enable      then press the keyboard's search key
+//     / attachment(s) disable
+// While it is on, an "Attachments" section appears in the settings and the "Open Attachments" command works.
+// While it is off, nothing of it can be found, the explorer shows every file again and open Attachments views close.
+// ---------------------------------------------------------------------------------------------------------------
+
+const ATT_VIEW_TYPE = 'my-note-minimap-attachments';
+const ATT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+// "/ attachment(s) enable", "/attachments disable", "/attachment enable": returns 'enable', 'disable' or null.
+function parseAttachmentsCommand(raw) {
+	const m = /^\s*\/\s*attachments?(?:\(s\))?\s+(enable|disable)\s*$/i.exec(String(raw || ''));
+	return m ? m[1].toLowerCase() : null;
+}
+
+class AttachmentsFeature {
+	constructor(plugin) {
+		this.plugin = plugin;
+		this.app = plugin.app;
+		this.on = false;
+		this.isReady = false;
+		this.expanded = new Set();
+		this.ignoredSet = new Set();
+		this.hooked = new Map(); // Files explorer tree -> function that puts its filter back
+		this.ribbon = null;
+	}
+
+	get s() {
+		return this.plugin.settings;
+	}
+
+	// The switch itself (the setting), as opposed to `on`, which is whether the parts are running.
+	get enabled() {
+		return !this.plugin._unloaded && this.s.attOn === true;
+	}
+
+	// Called once from onload: the view type and the command have to exist from the start (a view type cannot be
+	// registered twice, and a saved layout may still hold a leaf of it). Both do nothing while the feature is off.
+	register() {
+		const p = this.plugin;
+		try {
+			p.registerView(ATT_VIEW_TYPE, (leaf) => new AttachmentsView(leaf, this));
+			this.viewError = '';
+		} catch (e) {
+			this.viewError = e && e.message ? e.message : String(e);
+			console.error('My Note Minimap: attachments view', e);
+		}
+		p.addCommand({
+			id: 'open-attachments',
+			name: 'Open Attachments',
+			checkCallback: (checking) => {
+				if (!this.enabled) return false; // not in the command palette while it is off
+				if (!checking) void this.activate();
+				return true;
+			},
+		});
+		const refresh = debounce(() => {
+			if (this.on) this.updateExplorerHiding();
+		}, 300, true);
+		p.registerEvent(this.app.vault.on('create', refresh));
+		p.registerEvent(this.app.vault.on('rename', refresh));
+		p.registerEvent(this.app.workspace.on('layout-change', refresh));
+	}
+
+	ready() {
+		this.isReady = true;
+		this.sync();
+	}
+
+	// Starts or stops the parts to match the setting. Safe to call at any time.
+	sync() {
+		const want = this.isReady && this.enabled;
+		if (want && !this.on) this.start();
+		else if (!want && this.on) this.stop(true);
+	}
+
+	start() {
+		this.on = true;
+		this.expanded = new Set(Array.isArray(this.s.attExpanded) ? this.s.attExpanded : []);
+		if (!this.ribbon) {
+			try {
+				this.ribbon = this.plugin.addRibbonIcon('paperclip', 'Open Attachments', () => void this.activate());
+			} catch (e) {
+				this.ribbon = null;
+			}
+		}
+		this.updateExplorerHiding();
+	}
+
+	// `close`: also close open Attachments views (switching off). On unload they are left in the layout.
+	stop(close) {
+		this.on = false;
+		for (const undo of this.hooked.values()) {
+			try {
+				undo();
+			} catch (e) {
+				/* the explorer is gone */
+			}
+		}
+		this.hooked.clear();
+		if (this.ribbon) {
+			try {
+				this.ribbon.remove();
+			} catch (e) {
+				/* already gone */
+			}
+			this.ribbon = null;
+		}
+		if (close) {
+			try {
+				this.app.workspace.detachLeavesOfType(ATT_VIEW_TYPE);
+			} catch (e) {
+				/* nothing open */
+			}
+		}
+	}
+
+	save() {
+		this.s.attExpanded = Array.from(this.expanded);
+		this.plugin.saveDirty = true;
+		this.plugin.saveSoon();
+	}
+
+	ignored() {
+		return new Set(
+			String(this.s.attIgnored || '')
+				.split(/[\s,]+/)
+				.map((x) => x.replace(/^\./, '').toLowerCase())
+				.filter(Boolean)
+		);
+	}
+
+	refreshViews() {
+		for (const leaf of this.app.workspace.getLeavesOfType(ATT_VIEW_TYPE)) {
+			if (leaf.view instanceof AttachmentsView) leaf.view.render();
+		}
+	}
+
+	isAttachmentRow(item) {
+		if (!this.on || !this.s.attHideInExplorer || !item || !(item.file instanceof TFile)) return false;
+		const ext = item.file.extension.toLowerCase();
+		return !!ext && ext !== 'md' && !this.ignoredSet.has(ext);
+	}
+
+	// Hooks every open Files explorer (once each) and re-applies its filter. The explorer's own filter is used so its
+	// virtual scroller re-measures the rows (hiding them with plain CSS leaves it with stale heights and blank gaps).
+	updateExplorerHiding() {
+		this.ignoredSet = this.ignored();
+		for (const leaf of this.app.workspace.getLeavesOfType('file-explorer')) {
+			const tree = leaf.view && leaf.view.tree;
+			if (!tree || typeof tree.setSearchFilter !== 'function' || typeof tree.applySearchFilter !== 'function') continue;
+			if (!this.hooked.has(tree)) this.hook(tree);
+			tree.applySearchFilter();
+		}
+	}
+
+	hook(tree) {
+		const original = tree.setSearchFilter; // the prototype's method
+		let native = tree.filter || null; // e.g. the explorer's own search
+		const wrap = (fn) => (item) => !this.isAttachmentRow(item) && (!fn || fn(item));
+		tree.setSearchFilter = (fn) => {
+			native = fn;
+			original.call(tree, wrap(native));
+		};
+		original.call(tree, wrap(native));
+		this.hooked.set(tree, () => {
+			delete tree.setSearchFilter; // back to the prototype's method
+			original.call(tree, native);
+			if (typeof tree.applySearchFilter === 'function') tree.applySearchFilter();
+		});
+	}
+
+	// Opens the Attachments view (in the left sidebar), or brings it forward if it is already open. Every step that can
+	// fail says so in a notice, so a tap never does nothing without a word.
+	async activate() {
+		if (!this.enabled) {
+			new Notice('Attachments are switched off.');
+			return;
+		}
+		if (this.viewError) {
+			new Notice('Attachments could not start: ' + this.viewError);
+			return;
+		}
+		const ws = this.app.workspace;
+		try {
+			let leaf = ws.getLeavesOfType(ATT_VIEW_TYPE)[0] || null;
+			if (leaf && typeof leaf.loadIfDeferred === 'function') await leaf.loadIfDeferred(); // tabs load lazily
+			if (leaf && !(leaf.view instanceof AttachmentsView)) {
+				leaf.detach(); // a stale tab that never became the view: start again
+				leaf = null;
+			}
+			if (!leaf) {
+				leaf = ws.getLeftLeaf(false) || ws.getLeftLeaf(true) || null;
+				if (leaf) {
+					await leaf.setViewState({ type: ATT_VIEW_TYPE, active: true });
+				} else {
+					leaf = ws.getLeaf('tab'); // no sidebar tab to be had: an ordinary tab
+					await leaf.setViewState({ type: ATT_VIEW_TYPE, active: true });
+				}
+			}
+			if (!(leaf.view instanceof AttachmentsView)) throw new Error('the view did not load');
+			await ws.revealLeaf(leaf);
+			ws.setActiveLeaf(leaf, { focus: false });
+			if (Platform.isMobile && ws.leftSplit && ws.leftSplit.collapsed && typeof ws.leftSplit.expand === 'function') ws.leftSplit.expand();
+		} catch (e) {
+			console.error('My Note Minimap: open attachments', e);
+			new Notice('Attachments could not open: ' + (e && e.message ? e.message : e));
+		}
+	}
+
+	// Opens in Obsidian when it has a viewer for the type (images, SVG, PDF...), otherwise hands it to the system.
+	async openAttachment(file) {
+		const registry = this.app.viewRegistry;
+		if (registry && registry.typeByExtension && registry.typeByExtension[file.extension.toLowerCase()]) {
+			await this.app.workspace.getLeaf(false).openFile(file);
+			if (Platform.isMobile && this.app.workspace.leftSplit) this.app.workspace.leftSplit.collapse();
+		} else {
+			this.openExternal(file);
+		}
+	}
+
+	openExternal(file) {
+		if (typeof this.app.openWithDefaultApp === 'function') this.app.openWithDefaultApp(file.path);
+		else new Notice("Obsidian can't open ." + file.extension + ' files here.');
+	}
+}
+
+class AttachmentsView extends ItemView {
+	constructor(leaf, feature) {
+		super(leaf);
+		this.feature = feature;
+		this.tree = null;
+		this.query = '';
+		this.words = [];
+		this.sr = null;
+		this.rows = new Map();
+	}
+
+	getViewType() {
+		return ATT_VIEW_TYPE;
+	}
+	getDisplayText() {
+		return 'Attachments';
+	}
+	getIcon() {
+		return 'paperclip';
+	}
+
+	async onOpen() {
+		// A leaf left in a saved layout while the feature is off closes itself.
+		if (this.feature.s.attOn !== true) {
+			window.setTimeout(() => this.leaf.detach(), 0);
+			return;
+		}
+		const f = this.feature;
+		const root = this.contentEl;
+		root.empty();
+		root.addClass('nm-att-view');
+
+		// The same search bar as the settings page and the bookmarks list: a pill with a search icon, a result count and a
+		// clear button, the accent outline with a faint glow on focus, matches marked, and the rows rising into place.
+		const header = root.createDiv({ cls: 'nm-att-header' });
+		const bar = header.createDiv({ cls: 'nm-sr nm-att-sr' });
+		const field = bar.createDiv({ cls: 'nm-sr-field' });
+		setIcon(field.createSpan({ cls: 'nm-sr-icon' }), 'search');
+		const input = field.createEl('input', {
+			cls: 'nm-sr-input',
+			type: 'text',
+			attr: { placeholder: 'Filter attachments', 'aria-label': 'Filter attachments', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', enterkeyhint: 'search' },
+		});
+		const count = field.createSpan({ cls: 'nm-sr-count', attr: { 'aria-live': 'polite' } });
+		const clear = field.createEl('button', { cls: 'nm-sr-clear', attr: { type: 'button', 'aria-label': 'Clear filter' } });
+		setIcon(clear, 'x');
+		this.sr = { bar, input, count };
+		const apply = () => {
+			this.query = input.value.trim().toLowerCase();
+			bar.toggleClass('has-value', input.value.length > 0);
+			this.render(true);
+			if (this.tree) this.tree.scrollTop = 0;
+		};
+		input.addEventListener('input', apply);
+		clear.addEventListener('click', () => {
+			input.value = '';
+			apply();
+			input.focus();
+		});
+		input.addEventListener('keydown', (e) => {
+			if (e.key === 'Escape' && input.value) {
+				e.preventDefault();
+				e.stopPropagation(); // clears the filter first
+				input.value = '';
+				apply();
+			} else if (e.key === 'Enter') {
+				e.preventDefault();
+				input.blur(); // puts the keyboard away so the list can be scrolled
+			}
+		});
+		if (!prefersReducedMotion() && bar.animate) {
+			bar.animate([{ opacity: 0, transform: 'translateY(-8px)' }, { opacity: 1, transform: 'translateY(0)' }], { duration: 320, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'backwards' });
+		}
+		// While the box has focus, touching anything outside it (the view switcher at the bottom, the list, a button) lets go
+		// of the focus first. Otherwise the box stays focused behind the scenes, and whatever opens and closes next (the
+		// switcher's menu, the sidebar) hands the focus back to it and the keyboard comes up again.
+		const away = (e) => {
+			if (document.activeElement !== input) return;
+			const t = e && e.target;
+			if (t && bar.contains(t)) return; // inside the bar (typing, clear button): keep the focus
+			input.blur();
+		};
+		this.registerDomEvent(document, 'pointerdown', away, true);
+		// Another tab coming forward, or the sidebar closing, also puts the keyboard away.
+		this.registerEvent(this.app.workspace.on('active-leaf-change', (leaf) => {
+			if (leaf !== this.leaf && document.activeElement === input) input.blur();
+		}));
+		this.button(header, 'chevrons-up-down', 'Expand all', () => {
+			const all = [];
+			this.collect(this.build(this.app.vault.getRoot()), all);
+			f.expanded = new Set(all);
+			f.save();
+			this.render();
+		});
+		this.button(header, 'chevrons-down-up', 'Collapse all', () => {
+			f.expanded.clear();
+			f.save();
+			this.render();
+		});
+
+		this.tree = root.createDiv({ cls: 'nm-att-tree' });
+
+		const refresh = debounce(() => this.render(), 300, true);
+		this.registerEvent(this.app.vault.on('create', refresh));
+		this.registerEvent(this.app.vault.on('delete', refresh));
+		this.registerEvent(this.app.vault.on('rename', refresh));
+		this.registerEvent(this.app.workspace.on('file-open', () => this.highlight()));
+
+		this.render();
+	}
+
+	render(animate) {
+		if (!this.tree) return;
+		this.tree.empty();
+		this.rows.clear();
+		this.words = this.query.split(/\s+/).filter(Boolean);
+		const root = this.build(this.app.vault.getRoot());
+		if (this.sr) this.sr.count.setText(this.words.length ? (root.count === 1 ? '1 result' : root.count + ' results') : '');
+		if (root.count === 0) {
+			if (!this.query) {
+				this.tree.createDiv({ cls: 'nm-att-empty', text: 'No attachments in this vault.' });
+				return;
+			}
+			const empty = this.tree.createDiv({ cls: 'nm-sr-empty' });
+			const art = empty.createDiv({ cls: 'nm-sr-empty-art' });
+			const gi = typeof obsidian.getIcon === 'function' ? obsidian.getIcon('search-x') : null;
+			setIcon(art, gi ? 'search-x' : 'search');
+			empty.createDiv({ cls: 'nm-sr-empty-title', text: 'No attachments match \u201c' + this.query + '\u201d' });
+			empty.createDiv({ cls: 'nm-sr-empty-hint', text: 'Try a shorter or different word.' });
+			if (animate && !prefersReducedMotion() && empty.animate) {
+				empty.animate([{ opacity: 0, transform: 'translateY(10px) scale(0.98)' }, { opacity: 1, transform: 'translateY(0) scale(1)' }], { duration: 300, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'backwards' });
+			}
+			return;
+		}
+		this.renderChildren(this.tree, root);
+		this.highlight();
+		// Rows rise into place one after another after a change (a short, single motion, never a loop).
+		if (animate && !prefersReducedMotion()) {
+			let i = 0;
+			for (const el of Array.from(this.tree.children)) {
+				if (!el.animate) continue;
+				el.animate([{ opacity: 0, transform: 'translateY(10px)' }, { opacity: 1, transform: 'translateY(0)' }], {
+					duration: 260,
+					delay: Math.min(i++, 8) * 30,
+					easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)',
+					fill: 'backwards',
+				});
+			}
+		}
+	}
+
+	// Folder tree of non-Markdown files, pruned by the filter and the settings.
+	build(folder) {
+		const ignored = this.feature.ignored();
+		const q = this.query;
+		const words = this.words || [];
+		const b = { folder, branches: [], files: [], count: 0 };
+		for (const c of folder.children) {
+			if (c.name.startsWith('.')) continue;
+			if (c instanceof TFolder) {
+				const sub = this.build(c);
+				if (sub.count > 0 || (!q && this.feature.s.attHideEmpty === false)) b.branches.push(sub);
+			} else if (c instanceof TFile) {
+				const ext = c.extension.toLowerCase();
+				if (ext === 'md' || ignored.has(ext)) continue;
+				if (words.length) {
+					const low = c.name.toLowerCase();
+					if (!words.every((w) => low.includes(w))) continue;
+				}
+				b.files.push(c);
+			}
+		}
+		b.branches.sort((x, y) => ATT_COLLATOR.compare(x.folder.name, y.folder.name));
+		b.files.sort((x, y) => ATT_COLLATOR.compare(x.name, y.name));
+		b.count = b.files.length + b.branches.reduce((n, s) => n + s.count, 0);
+		return b;
+	}
+
+	collect(b, out) {
+		for (const s of b.branches) {
+			out.push(s.folder.path);
+			this.collect(s, out);
+		}
+	}
+
+	renderChildren(parent, b) {
+		for (const sub of b.branches) this.renderFolder(parent, sub);
+		for (const f of b.files) this.renderFile(parent, f);
+	}
+
+	renderFolder(parent, b) {
+		const f = this.feature;
+		const path = b.folder.path;
+		const open = !!this.query || f.expanded.has(path); // filtering opens everything
+		const wrap = parent.createDiv({ cls: 'nm-att-folder' + (open ? ' is-expanded' : '') });
+		const row = wrap.createDiv({ cls: 'nm-att-row nm-att-folder-row' });
+		setIcon(row.createSpan({ cls: 'nm-att-chevron' }), 'chevron-right');
+		row.createSpan({ cls: 'nm-att-name', text: b.folder.name });
+		row.createSpan({ cls: 'nm-att-count', text: String(b.count) });
+		const kids = wrap.createDiv({ cls: 'nm-att-children' });
+
+		let built = false;
+		const draw = () => {
+			if (built) return;
+			built = true;
+			this.renderChildren(kids, b); // children are only drawn once the folder is opened
+			this.highlight();
+		};
+		if (open) draw();
+
+		row.addEventListener('click', () => {
+			if (this.query) return;
+			const expand = !wrap.hasClass('is-expanded');
+			wrap.toggleClass('is-expanded', expand);
+			if (expand) {
+				draw();
+				f.expanded.add(path);
+			} else {
+				f.expanded.delete(path);
+			}
+			f.save();
+		});
+		row.addEventListener('contextmenu', (e) => this.menu(e, b.folder));
+	}
+
+	renderFile(parent, file) {
+		const row = parent.createDiv({ cls: 'nm-att-row nm-att-file-row' });
+		row.createSpan({ cls: 'nm-att-chevron' }); // spacer so names line up with folder names
+		const nameEl = row.createSpan({ cls: 'nm-att-name', text: file.basename });
+		markWords(nameEl, this.words);
+		if (file.extension) row.createSpan({ cls: 'nm-att-badge', text: file.extension });
+		row.addEventListener('click', () => void this.feature.openAttachment(file));
+		row.addEventListener('contextmenu', (e) => this.menu(e, file));
+		this.rows.set(file.path, row);
+	}
+
+	highlight() {
+		const af = this.app.workspace.getActiveFile();
+		const active = af ? af.path : undefined;
+		this.rows.forEach((row, path) => row.toggleClass('is-active', path === active));
+	}
+
+	menu(e, file) {
+		e.preventDefault();
+		const menu = new Menu();
+		if (file instanceof TFile) {
+			menu.addItem((i) => i.setTitle('Open in default app').setIcon('external-link').onClick(() => this.feature.openExternal(file)));
+		}
+		// Lets Obsidian (and other plugins) add the usual rename / delete / move items.
+		this.app.workspace.trigger('file-menu', menu, file, 'file-explorer-context-menu');
+		menu.showAtMouseEvent(e);
+	}
+
+	button(parent, icon, label, fn) {
+		const b = parent.createDiv({ cls: 'clickable-icon', attr: { 'aria-label': label } });
+		setIcon(b, icon);
+		b.addEventListener('click', fn);
+	}
+}
+
 class NoteMinimapPlugin extends Plugin {
 	// Adds or removes the style tag that hides Obsidian's native scrollbar, following the setting.
 	applyNativeScrollbar() {
@@ -3393,8 +4187,18 @@ class NoteMinimapPlugin extends Plugin {
 		// Own copy: the default array is shared, and adding an exclusion would otherwise change the default itself.
 		this.settings.exclusions = Array.isArray(saved.exclusions) ? saved.exclusions.slice() : [];
 		// Page bookmarks: an own list (the default array is shared), keeping only entries that are complete.
-		this.settings.bookmarks = (Array.isArray(saved.bookmarks) ? saved.bookmarks : []).filter((b) => b && typeof b.path === 'string' && typeof b.name === 'string' && typeof b.line === 'number');
+		this.settings.bookmarks = (Array.isArray(saved.bookmarks) ? saved.bookmarks : []).filter((b) => b && typeof b.path === 'string' && typeof b.name === 'string' && typeof b.line === 'number').map((b) => {
+			if (typeof b.del !== 'number') delete b.del;
+			return b;
+		});
 		this.settings.bookmarksOn = this.settings.bookmarksOn !== false;
+		// Attachments: off unless it was switched on; an own list of open folders (the default array is shared).
+		this.settings.attOn = this.settings.attOn === true;
+		this.settings.attExpanded = Array.isArray(saved.attExpanded) ? saved.attExpanded.filter((x) => typeof x === 'string') : [];
+		this.settings.attIgnored = typeof this.settings.attIgnored === 'string' ? this.settings.attIgnored : DEFAULTS.attIgnored;
+		this.settings.attHideEmpty = this.settings.attHideEmpty !== false;
+		this.settings.attHideInExplorer = this.settings.attHideInExplorer !== false;
+		if (!Number.isFinite(Number(this.settings.bookmarkKeepDays)) || Number(this.settings.bookmarkKeepDays) < 0) this.settings.bookmarkKeepDays = DEFAULTS.bookmarkKeepDays;
 		// v2 raised the default touch sizes; upgrade anyone still on the old defaults.
 		if ((saved.ver || 1) < 2) {
 			if (saved.hitWidth === 44) this.settings.hitWidth = DEFAULTS.hitWidth;
@@ -3500,6 +4304,11 @@ class NoteMinimapPlugin extends Plugin {
 		// Page bookmarks: long-press the search button. Nothing is listening while the setting is off.
 		this.bookmarks = new PageBookmarks(this);
 		this.app.workspace.onLayoutReady(() => this.bookmarks.ready());
+
+		// Attachments: invisible until it is switched on from the settings search. Nothing runs while it is off.
+		this.attachments = new AttachmentsFeature(this);
+		this.attachments.register();
+		this.app.workspace.onLayoutReady(() => this.attachments.ready());
 
 		// The window's height with no keyboard in it, for the pop-ups that move up out of the keyboard's way (KeyboardLift).
 		if (Platform.isMobile) {
@@ -4017,6 +4826,7 @@ class NoteMinimapPlugin extends Plugin {
 		this._guardT = null;
 		if (this.guard) this.guard.stop();
 		if (this.bookmarks) this.bookmarks.stop();
+		if (this.attachments) this.attachments.stop(false);
 		if (this.tabArrows) this.tabArrows.stop();
 		if (this.searchFind) this.searchFind.stop();
 		if (this.noteZoom) this.noteZoom.stop();
@@ -8104,6 +8914,7 @@ class MinimapSettingTab extends PluginSettingTab {
 	// below glide up on their own graphics layers. Not rebuilding the tab keeps the scroll position and everything else.
 	setFold(wrap, open) {
 		if (!wrap) return;
+		if (!open) wrap.removeClass('nm-sr-open'); // switched off while searching: the group closes like any other
 		const was = !wrap.hasClass('nm-collapsed');
 		if (was === open && !wrap._foldEnd) return;
 		const inner = wrap.firstElementChild;
@@ -8225,11 +9036,447 @@ class MinimapSettingTab extends PluginSettingTab {
 		return this.containerEl.closest('.vertical-tab-content') || null;
 	}
 
+	// Leaving the settings forgets the search, so the next visit starts with the full list.
+	hide() {
+		this.unwatchSearch();
+		if (this._srBox) {
+			this._srBox.classList.remove('nm-sr-clip');
+			this._srBox.style.removeProperty('--nm-sr-clip');
+			this._srBox = null;
+		}
+		this._query = '';
+		this._sr = null;
+		this._srShown = false;
+	}
+
+	// ----- search ---------------------------------------------------------------------------------------------------
+	// A search bar at the top of the page (it stays in view while the list scrolls). Typing narrows the rows to those whose
+	// name, description or section title holds every word typed; matching words are marked; a row inside a switched-off group
+	// is shown with the group opened so it can be found; sections with no match go away. Nothing is rebuilt: rows are only
+	// hidden and shown, so every control keeps its state and the page keeps working while a search is on.
+
+	mountSearch() {
+		const root = this.containerEl;
+		const bar = root.createDiv({ cls: 'nm-sr' });
+		const field = bar.createDiv({ cls: 'nm-sr-field' });
+		const lead = field.createSpan({ cls: 'nm-sr-icon' });
+		setIcon(lead, 'search');
+		const input = field.createEl('input', {
+			cls: 'nm-sr-input',
+			type: 'text',
+			attr: { placeholder: 'Search settings', 'aria-label': 'Search settings', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', enterkeyhint: 'search' },
+		});
+		input.value = this._query || '';
+		const count = field.createSpan({ cls: 'nm-sr-count', attr: { 'aria-live': 'polite' } });
+		const clear = field.createEl('button', { cls: 'nm-sr-clear', attr: { type: 'button', 'aria-label': 'Clear search' } });
+		setIcon(clear, 'x');
+		const empty = root.createDiv({ cls: 'nm-sr-empty nm-hidden' });
+		const art = empty.createDiv({ cls: 'nm-sr-empty-art' });
+		const gi = typeof obsidian.getIcon === 'function' ? obsidian.getIcon('search-x') : null;
+		const defIcon = gi ? 'search-x' : 'search';
+		const defHint = 'Try a shorter or different word, like \u201cbookmark\u201d or \u201ccolour\u201d.';
+		setIcon(art, defIcon);
+		const emptyTitle = empty.createDiv({ cls: 'nm-sr-empty-title' });
+		const emptyHint = empty.createDiv({ cls: 'nm-sr-empty-hint', text: defHint });
+		this._sr = { bar, field, input, count, clear, empty, emptyTitle, emptyHint, art, defIcon, defHint };
+		this.paintSearchBg();
+		requestAnimationFrame(() => this.paintSearchBg());
+		this.watchSearch();
+
+		input.addEventListener('input', () => {
+			this._query = input.value;
+			this.runSearch(input.value, false);
+		});
+		clear.addEventListener('click', () => {
+			input.value = '';
+			this._query = '';
+			this.runSearch('', false);
+			input.focus();
+		});
+		input.addEventListener('keydown', (e) => {
+			if (e.key === 'Escape' && input.value) {
+				e.preventDefault();
+				e.stopPropagation(); // clears the search first, instead of closing the settings
+				input.value = '';
+				this._query = '';
+				this.runSearch('', false);
+			} else if (e.key === 'Enter') {
+				e.preventDefault();
+				const cmd = parseAttachmentsCommand(input.value);
+				if (cmd) this.runSrCommand(cmd);
+				input.blur(); // puts the keyboard away so the results can be scrolled
+			}
+		});
+		// The bar glides in once when the settings open (not on a rebuild).
+		if (!this._srShown) {
+			this._srShown = true;
+			const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+			if (!reduced && bar.animate) {
+				bar.animate([{ opacity: 0, transform: 'translateY(-8px)' }, { opacity: 1, transform: 'translateY(0)' }], { duration: 320, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'backwards' });
+			}
+		}
+	}
+
+	// The bar is solid so rows scroll under it, so it must be exactly the colour of what is behind it. Themes colour the
+	// settings page differently, so the colour is read from the nearest element that has one.
+	paintSearchBg() {
+		const sr = this._sr;
+		if (!sr || !sr.bar.isConnected) return;
+		let el = this.containerEl;
+		let bg = '';
+		while (el && el.nodeType === 1) {
+			const c = getComputedStyle(el).backgroundColor;
+			if (c && c !== 'transparent' && !/,\s*0\)$/.test(c)) {
+				bg = c;
+				break;
+			}
+			el = el.parentElement;
+		}
+		if (bg) sr.bar.style.setProperty('--nm-sr-bg', bg);
+	}
+
+	// The line the page is clipped at depends on the size of the screen (a turned phone, a folded or unfolded foldable, a
+	// resized window). So it is measured again whenever the page or the window changes size, and once more shortly after
+	// (a fold finishes after the first event).
+	watchSearch() {
+		this.unwatchSearch();
+		let raf = 0;
+		let late = 0;
+		const run = () => {
+			raf = 0;
+			this.remeasureSearch();
+		};
+		const kick = () => {
+			if (!raf) raf = requestAnimationFrame(run);
+			window.clearTimeout(late);
+			late = window.setTimeout(run, 200);
+		};
+		const offs = [];
+		if (typeof window.addEventListener === 'function') {
+			window.addEventListener('resize', kick);
+			window.addEventListener('orientationchange', kick);
+			offs.push(() => {
+				window.removeEventListener('resize', kick);
+				window.removeEventListener('orientationchange', kick);
+			});
+		}
+		const box = this.scrollBox();
+		if (box && typeof ResizeObserver === 'function') {
+			const ro = new ResizeObserver(kick);
+			ro.observe(box);
+			offs.push(() => ro.disconnect());
+		}
+		offs.push(() => {
+			if (raf) cancelAnimationFrame(raf);
+			window.clearTimeout(late);
+		});
+		this._srOff = () => offs.forEach((f) => f());
+	}
+
+	unwatchSearch() {
+		if (this._srOff) this._srOff();
+		this._srOff = null;
+	}
+
+	// While pinned the bar sits on the clip line (it is stuck there, or at its natural place at the top), so its distance from
+	// the top of the page is the line itself; as an ordinary row it is that distance plus how far the page is scrolled.
+	remeasureSearch() {
+		const sr = this._sr;
+		if (!sr || !sr.bar.isConnected) return;
+		const bx = this.scrollBox();
+		if (!bx) return;
+		const pinned = sr.bar.classList.contains('has-value');
+		const pad = sr.bar.getBoundingClientRect().top - bx.getBoundingClientRect().top + (pinned ? 0 : bx.scrollTop);
+		if (!(pad > 0 && pad < 600)) return;
+		this._srPad = pad;
+		if (pinned) this.pinSearch(true);
+	}
+
+	// While the bar is pinned (something is typed), everything above it on the page is clipped away.
+	pinSearch(on) {
+		const box = this.scrollBox() || this._srBox;
+		if (!box) return;
+		this._srBox = box;
+		if (on && this._srPad > 0) {
+			box.style.setProperty('--nm-sr-clip', Math.round(this._srPad) + 'px');
+			box.classList.add('nm-sr-clip');
+		} else {
+			box.classList.remove('nm-sr-clip');
+		}
+	}
+
+	// Lower case, with the British spelling folded so \u201ccolor\u201d finds \u201ccolour\u201d.
+	srNorm(t) {
+		return String(t || '').toLowerCase().replace(/colour/g, 'color');
+	}
+
+	runSearch(raw, instant) {
+		const root = this.containerEl;
+		const sr = this._sr;
+		if (!sr || !root) return;
+		// How far the page's own top padding pushes the bar down (measured while the bar is still an ordinary row). While pinned,
+		// the page is clipped above that line, so no row can show between the settings header and the bar: the header and the
+		// bar read as one piece, with a fade under the bar.
+		if (!sr.bar.classList.contains('has-value')) {
+			const bx = this.scrollBox();
+			if (bx && sr.bar.isConnected) {
+				const pad = sr.bar.getBoundingClientRect().top - bx.getBoundingClientRect().top + bx.scrollTop;
+				if (pad > 0 && pad < 600) this._srPad = pad;
+			}
+		}
+		this.endSrStatus();
+		const typed = String(raw || '').trim();
+		const tokens = typed ? this.srNorm(typed).split(/\s+/).filter(Boolean) : [];
+		const searching = tokens.length > 0;
+		root.toggleClass('nm-searching', searching);
+		sr.bar.toggleClass('has-value', String(raw || '').length > 0);
+		this.pinSearch(String(raw || '').length > 0);
+
+		const items = Array.from(root.querySelectorAll('.setting-item'));
+		const before = new Set(items.filter((el) => !el.classList.contains('nm-sr-hide')));
+		root.querySelectorAll('.nm-sr-open').forEach((el) => el.classList.remove('nm-sr-open'));
+		this.clearMarks(root);
+
+		if (!searching) {
+			for (const el of items) el.classList.remove('nm-sr-hide');
+			sr.empty.addClass('nm-hidden');
+			sr.count.setText('');
+			return;
+		}
+
+		const textOf = (el, sel) => {
+			const n = el.querySelector(sel);
+			return n ? n.textContent || '' : '';
+		};
+		const groups = [];
+		let group = null;
+		const hits = [];
+		for (const el of items) {
+			if (el.classList.contains('setting-item-heading')) {
+				group = { el, title: this.srNorm(textOf(el, '.setting-item-name')), hits: 0 };
+				groups.push(group);
+				continue;
+			}
+			const hay = (group ? group.title + ' ' : '') + this.srNorm(textOf(el, '.setting-item-name') + ' ' + textOf(el, '.setting-item-description'));
+			const ok = tokens.every((t) => hay.includes(t));
+			el.classList.toggle('nm-sr-hide', !ok);
+			if (ok) {
+				hits.push(el);
+				if (group) group.hits++;
+			}
+		}
+		for (const g of groups) g.el.classList.toggle('nm-sr-hide', g.hits === 0);
+
+		// A hit inside a folded group: the group is opened for the search, and the row just above it (the switch that
+		// controls the group) is shown with it so it is clear what the setting belongs to.
+		const shown = new Set(hits);
+		for (const el of hits) {
+			for (let w = el.parentElement; w && w !== root; w = w.parentElement) {
+				if (!w.classList.contains('nm-collapse')) continue;
+				w.classList.add('nm-sr-open');
+				const prev = w.previousElementSibling;
+				if (prev && prev.classList.contains('setting-item') && !prev.classList.contains('setting-item-heading')) {
+					prev.classList.remove('nm-sr-hide');
+					shown.add(prev);
+				}
+			}
+		}
+		for (const g of groups) if (g.hits > 0) shown.add(g.el);
+
+		// Mark the words found (in names and in plain-text descriptions).
+		const marks = [];
+		for (const t of tokens) {
+			marks.push(t);
+			if (t.includes('color')) marks.push(t.replace(/color/g, 'colour'));
+		}
+		for (const el of hits) {
+			this.markText(el.querySelector('.setting-item-name'), marks);
+			this.markText(el.querySelector('.setting-item-description'), marks);
+		}
+
+		const n = hits.length;
+		sr.count.setText(n === 1 ? '1 result' : n + ' results');
+		const wasEmpty = !sr.empty.hasClass('nm-hidden');
+		sr.empty.toggleClass('nm-hidden', n > 0);
+		if (n === 0) sr.emptyTitle.setText('No settings match \u201c' + typed + '\u201d');
+
+		const box = this.scrollBox();
+		if (!instant && box) box.scrollTop = 0;
+
+		// Rows that were hidden a moment ago rise into place one after another (a short, single motion, never a loop).
+		const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		if (instant || reduced) return;
+		let i = 0;
+		for (const el of items) {
+			if (!shown.has(el) || before.has(el) || !el.animate) continue;
+			el.animate([{ opacity: 0, transform: 'translateY(10px)' }, { opacity: 1, transform: 'translateY(0)' }], {
+				duration: 260,
+				delay: Math.min(i++, 8) * 30,
+				easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)',
+				fill: 'backwards',
+			});
+		}
+		if (n === 0 && !wasEmpty && sr.empty.animate) {
+			sr.empty.animate([{ opacity: 0, transform: 'translateY(10px) scale(0.98)' }, { opacity: 1, transform: 'translateY(0) scale(1)' }], { duration: 300, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'backwards' });
+		}
+	}
+
+	// ----- hidden commands in the search box ------------------------------------------------------------------------
+	// "/ attachment(s) enable" or "/ attachment(s) disable", then the keyboard's search key. The result is shown in the
+	// place where "No settings match" would be, and goes away with the next change to the text.
+
+	runSrCommand(cmd) {
+		const p = this.plugin;
+		const sr = this._sr;
+		if (!sr) return;
+		const want = cmd === 'enable';
+		const was = p.settings.attOn === true;
+		p.settings.attOn = want;
+		p.saveDirty = true;
+		p.saveSoon();
+		if (p.attachments) p.attachments.sync();
+		if (want) this.mountAttachmentSettings();
+		else this.unmountAttachmentSettings();
+		// The text is a command, not a search: it matches nothing, so the page stays empty under the result.
+		this.runSearch(sr.input.value, true);
+		if (want) {
+			this.showSrStatus('Attachment Settings Enabled', was ? 'They were already on.' : 'Clear the search to find them under \u201cAttachments\u201d.', 'paperclip');
+		} else {
+			this.showSrStatus('Attachment Settings Disabled', was ? 'They are hidden again.' : 'They were already off.', 'paperclip-off');
+		}
+	}
+
+	showSrStatus(title, hint, icon) {
+		const sr = this._sr;
+		if (!sr) return;
+		sr.empty.removeClass('nm-hidden');
+		sr.empty.addClass('nm-sr-status');
+		sr.count.setText('');
+		sr.emptyTitle.setText(title);
+		sr.emptyHint.setText(hint);
+		sr.art.empty();
+		if (icon === 'paperclip-off') this.paperclipOff(sr.art);
+		else setIcon(sr.art, icon);
+		const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		if (!reduced && sr.empty.animate) {
+			sr.empty.animate([{ opacity: 0, transform: 'translateY(10px) scale(0.98)' }, { opacity: 1, transform: 'translateY(0) scale(1)' }], { duration: 300, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'backwards' });
+		}
+	}
+
+	// A paperclip with a line cutting through it (Obsidian has no such icon). The line has a gap of the circle's colour on
+	// both sides, so it reads as cutting through the clip.
+	paperclipOff(host) {
+		const NS = 'http://www.w3.org/2000/svg';
+		const svg = document.createElementNS(NS, 'svg');
+		for (const [k, v] of Object.entries({ viewBox: '0 0 24 24', width: '24', height: '24', fill: 'none', stroke: 'currentColor', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' })) svg.setAttribute(k, v);
+		svg.setAttribute('class', 'svg-icon nm-paperclip-off');
+		const clip = document.createElementNS(NS, 'path');
+		clip.setAttribute('d', 'm21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48');
+		const gap = document.createElementNS(NS, 'path');
+		gap.setAttribute('d', 'm3 3 18 18');
+		gap.style.stroke = 'var(--background-secondary)';
+		gap.style.strokeWidth = '5';
+		const line = document.createElementNS(NS, 'path');
+		line.setAttribute('d', 'm3 3 18 18');
+		svg.append(clip, gap, line);
+		host.appendChild(svg);
+	}
+
+	endSrStatus() {
+		const sr = this._sr;
+		if (!sr || !sr.empty.hasClass('nm-sr-status')) return;
+		sr.empty.removeClass('nm-sr-status');
+		sr.emptyHint.setText(sr.defHint);
+		sr.art.empty();
+		setIcon(sr.art, sr.defIcon);
+	}
+
+	// The Attachments section. It is only drawn while the feature is on, so while it is off there is nothing in the page
+	// for the search to find.
+	mountAttachmentSettings() {
+		const p = this.plugin;
+		const f = p.attachments;
+		if (!f || p.settings.attOn !== true) return;
+		if (this._attBox && this._attBox.isConnected) return;
+		const box = this.containerEl.createDiv({ cls: 'nm-att-settings' });
+		this._attBox = box;
+		const s = p.settings;
+
+		new Setting(box).setName('Attachments').setHeading();
+
+		new Setting(box)
+			.setName('Open Attachments')
+			.setDesc('Shows the list of attachments in the left sidebar.')
+			.addButton((b) =>
+				b.setButtonText('Open').onClick(() => {
+					void f.activate();
+					try {
+						this.app.setting.close(); // so the sidebar can be seen
+					} catch (e) {
+						/* stays open */
+					}
+				})
+			);
+
+		new Setting(box)
+			.setName('Hide folders with no attachments')
+			.setDesc('Folders that only contain notes are left out of the tree.')
+			.addToggle((t) =>
+				t.setValue(s.attHideEmpty !== false).onChange((v) => {
+					s.attHideEmpty = v;
+					f.save();
+					f.refreshViews();
+				})
+			);
+
+		new Setting(box)
+			.setName('Ignored extensions')
+			.setDesc('Comma-separated file types to leave out of the Attachments view, for example: canvas, base')
+			.addText((t) =>
+				t.setValue(s.attIgnored || '').onChange((v) => {
+					s.attIgnored = v;
+					f.save();
+					f.refreshViews();
+					f.updateExplorerHiding();
+				})
+			);
+
+		new Setting(box)
+			.setName('Hide attachments in the Files explorer')
+			.setDesc('Attachments only show up in the Attachments view. Types listed under \u201cIgnored extensions\u201d stay visible in Files.')
+			.addToggle((t) =>
+				t.setValue(s.attHideInExplorer !== false).onChange((v) => {
+					s.attHideInExplorer = v;
+					f.save();
+					f.updateExplorerHiding();
+				})
+			);
+	}
+
+	unmountAttachmentSettings() {
+		if (this._attBox) this._attBox.remove();
+		this._attBox = null;
+	}
+
+	markText(el, words) {
+		markWords(el, words);
+	}
+
+	clearMarks(root) {
+		root.querySelectorAll('mark.nm-sr-mark').forEach((m) => {
+			const par = m.parentNode;
+			if (!par) return;
+			par.replaceChild(document.createTextNode(m.textContent || ''), m);
+			par.normalize();
+		});
+	}
+
 	build() {
 		const { containerEl } = this;
 		const p = this.plugin;
 		containerEl.empty();
 		containerEl.addClass('nm-settings');
+		this.mountSearch();
 
 		new Setting(containerEl).setName('Updates').setHeading();
 
@@ -8484,6 +9731,21 @@ class MinimapSettingTab extends PluginSettingTab {
 					else p.bookmarks.open();
 				})
 			);
+		new Setting(containerEl)
+			.setName('Keep bookmarks of deleted notes')
+			.setDesc('When you delete a note, its bookmarks are hidden for this long and come back if a note with the same name returns.')
+			.addDropdown((d) => {
+				const opts = [[0, 'Remove at once'], [1, '1 day'], [3, '3 days'], [7, '7 days'], [14, '14 days'], [30, '30 days']];
+				const cur = Number(p.settings.bookmarkKeepDays);
+				if (Number.isFinite(cur) && !opts.some((o) => o[0] === cur)) opts.push([cur, cur + ' days']);
+				for (const o of opts) d.addOption(String(o[0]), o[1]);
+				d.setValue(String(Number.isFinite(cur) ? cur : 3));
+				d.onChange(async (v) => {
+					p.settings.bookmarkKeepDays = Number(v);
+					if (p.bookmarks) p.bookmarks.purge();
+					await p.saveSettings();
+				});
+			});
 		new Setting(containerEl)
 			.setName('Search button opens Find')
 			.setDesc('Opens Find instead of the quick switcher. Phone and tablet only.')
@@ -9705,6 +10967,8 @@ class MinimapSettingTab extends PluginSettingTab {
 		);
 
 		drawTags();
+		this.mountAttachmentSettings(); // nothing is drawn unless it was switched on from the search box
+		this.runSearch(this._query || '', true);
 	}
 }
 
