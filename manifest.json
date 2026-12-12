@@ -1,9 +1,9 @@
 {
 	"id": "my-note-minimap",
 	"name": "My Note Minimap",
-	"version": "8.4.4",
+	"version": "9.0.0",
 	"minAppVersion": "1.8.0",
-	"description": "Adds a colour-coded minimap beside each markdown note, with click-and-drag navigation.",
+	"description": "Adds a smooth scrollbar or a colour-coded minimap beside each note, with a page bubble, page bookmarks and a polished Find bar.",
 	"author": "Khalid",
 	"authorUrl": "https://github.com/SytheWardon",
 	"isDesktopOnly": false

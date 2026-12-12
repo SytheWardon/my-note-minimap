@@ -13,6 +13,7 @@ An [Obsidian](https://obsidian.md) plugin that adds a scrollbar or a colour-code
 - **Search button opens Find** (new in 6.5.1, off by default): a tap on the bottom bar's search button opens Find in the note instead of the quick switcher.
 - **Tab arrows** (new in 6.5.0, off by default): the bottom bar's left and right arrows switch to the previous and next tab.
 - **Page bookmarks** (new in 6.4.4): long-press the search button to bookmark the page you are on and to open all your bookmarks, across every note and tab.
+- **A polished Find bar** (new in 8.5.0): Obsidian's Find bar gets the look and motion of the plugin's other search bars, and the scrollbar stays clear of it. On by default; see *Search button opens Find*.
 - **Easy to restyle:** bar colour, width, shape, opacity, glow, and which side it sits on. The bar width adapts to your screen by default.
 - **Smooth motion:** the bubble and the bar's track fade in and out together, and the top and bottom bars can slide away while you scroll.
 - **Fits your device:** margins scale with your screen, so nothing sits under notches, the header buttons or the bottom bar.
@@ -123,6 +124,16 @@ Opening the keyboard also resizes the screen, but it does not flip portrait and 
 
 A quick tap on the search button in the bottom bar opens **Find** in the note you are reading, the same Find bar as Menu → Find…, instead of the quick switcher. Only a tap does this: holding the button still opens the bookmark menu when **Page bookmarks** is on, and when it is off, holding goes to the quick switcher, so the quick switcher is never out of reach. With no note open (a graph, settings, an empty tab) the button works as Obsidian made it. It works in editing and reading view. Turning it off gives the button back to Obsidian; nothing listens while it is off.
 
+## Find bar look
+
+**On by default.** Phone and tablet app. Turn it off under **Settings → My Note Minimap → Search button opens Find → Find bar look**; turning it off puts Obsidian's Find bar back exactly as Obsidian made it, and nothing listens.
+
+- **The bar.** It glides in when it opens, its outline and glow follow the focus, and the box turns red with a small nudge when nothing matches.
+- **The X and the count.** With text in the box the X (inside the box) turns in and clears it, and the result count (*3 / 12*) fades in; when the box is emptied both go away the same way. While the box is empty, Obsidian's own close X shows at the end of the buttons, so Find can always be closed.
+- **The matches in the note.** Every match is marked in the accent colour with a line under it; the current one is stronger and gives a small pop when it moves. It is drawn in a light way, so a letter with hundreds of matches does not slow the phone. In reading view the boxes are put back on their words if the note shifted after a jump to a match far down.
+- **Follows the top bar.** When the note's top bar slides away, the Find bar rises into the room it leaves, and goes back down when the bar returns, over the same time as the bars. The scrollbar (or minimap), its arrows and the page circle move with it.
+- **The keyboard.** When you put the keyboard away, the box lets go of the focus, so tapping elsewhere does not bring the keyboard back; tap the box to type again.
+
 ## Tab arrows
 
 **Off by default.** Phone and tablet app only. It was a separate plugin (Tab Arrows 2.0.0) and is now built in. Turn it on under **Settings → My Note Minimap → Tab arrows**; its rows open below the switch.
@@ -179,11 +190,10 @@ Nothing is sent about you or your notes. No analytics, no telemetry.
 
 Recent versions in short. Older notes are at the bottom.
 
-- **8.4.4:** With the Attachments filter focused (glowing), tapping the view switcher at the bottom, the list or a button no longer brings the keyboard back: the filter lets go of focus as soon as you touch anything outside it.
-- **8.4.3:** The Attachments list no longer shows rows through a gap above its filter (the filter is a fixed header and only the list scrolls), and its filter now has the same look and motion as the bookmarks and settings search: icon, result count, clear button, focus glow, highlighted matches, rows rising into place and a "no match" panel.
-- **8.4.2:** Opening Attachments is more robust (lazy tabs, no free sidebar tab) and says why in a notice if it cannot open. The Attachments settings have an Open button.
-- **8.4.1:** The "Attachment Settings Disabled" result shows a paperclip with a line through it.
-- **8.4.0:** The Attachments plugin is now part of this plugin, hidden until switched on. In Settings, type `/ attachment(s) enable` into the search box and press the keyboard's search key (`/ attachment(s) disable` switches it off again). While it is off there is no setting, command, ribbon icon or view for it.
+- **9.0.0:** A polish release. **Find bar:** the X inside the box and the result count now move like the other search bars (they turn in and fade in with text, and turn away and fade out when the box is emptied); Obsidian's own close X is shown only while the box is empty, so Find can always be closed. The Find bar follows the note's top bar (it rises into the room the bar leaves and goes back down when it returns) and the scrollbar, its arrows and the page circle move with it, with no bounce. The match marking is drawn in a much cheaper way, so Find no longer slows or freezes the phone, and in reading view the boxes are put back on their words after jumping to a far-off match. The keyboard no longer comes back when you tap elsewhere after putting it away with Find open, and the strip and its arrows no longer shake while the keyboard slides. **Page circle:** it stays level with the thumb while the strip resizes or moves, and eases across sudden jumps instead of copying them. Housekeeping: old release notes for the Find bar's development were folded into this one, and the plugin's description was updated.
+- **8.5.1:** The Find bar look is matched to Obsidian's real Find bar (checked against the Obsidian 1.15.1 app): the outline goes on the box, the count keeps its centring while it fades in, the search icon follows the focus, and the matches are marked through the classes Obsidian really uses (the editor's current match and the reading view's boxes).
+- **8.5.0:** New option, Find bar look (on by default, under Search button opens Find): the Find bar gets the look and motion of the other search bars. It glides in, its outline and glow follow the focus, the result count fades in once you type, the field turns red with a small nudge when nothing matches, the buttons give when pressed, and the matches in the note are marked in the accent colour with a pulse on the current one.
+- **8.4.6:** The glow around the settings search and the bookmarks filter is tighter (both share one look).
 - **8.3.3:** Going to a bookmark no longer makes the keyboard pop up and drop. The list closes first, then the note opens without taking focus.
 - **8.3.2:** The highlight on matched words (settings search and bookmark filter) is now drawn in the theme's accent colour with a thin underline, so it shows in every theme, and it no longer spreads the letters apart.
 - **8.3.1:** The bookmark list's backdrop no longer blurs the note. It is a plain dim in your theme's colour (about 80%), and still fades in and out with the list.

@@ -28,7 +28,7 @@ const UPDATE_EVERY_MS = 24 * 60 * 60 * 1000; // the automatic check runs at most
 // The version of this code. It travels inside main.js, so it is always the version that is actually running (Obsidian
 // only reads manifest.json at start-up, and reading it from disk ourselves caused a hitch). Keep it equal to the
 // version in manifest.json; the release workflow refuses to publish if they differ.
-const PLUGIN_VERSION = '8.4.4';
+const PLUGIN_VERSION = '9.0.0';
 
 // 1 if version a is newer than b, -1 if older, 0 if the same ("1.2.3" style, a leading "v" is ignored).
 function cmpVer(a, b) {
@@ -105,6 +105,7 @@ const DEFAULTS = {
 	zoomMin: 100, // the smallest zoom (percent): 100 means a note can only be made bigger than normal
 	zoomMax: 300, // the largest zoom (percent)
 	searchFind: false, // a tap on the search button opens Find in the note (long press is unchanged). Off by default
+	findStyle: true, // the Find bar gets the look and motion of the other search bars
 	taOn: false, // Tab arrows (the old Tab Arrows plugin): the bottom bar's left and right arrows switch tabs. Off by default
 	taWrap: true, // from the last tab, "next" goes to the first (and the other way round)
 	taPill: true, // a small pill above the bottom bar saying which tab you are on; while on, the tab button shows a tabs icon
@@ -1462,6 +1463,42 @@ function markWords(el, words) {
 	el.appendChild(frag);
 }
 
+// A CSS-style cubic-bezier(x1, y1, x2, y2) as a function of time (0..1) -> progress (0..1), for movement driven from the script.
+function cubicBezier(x1, y1, x2, y2) {
+	const cx = 3 * x1;
+	const bx = 3 * (x2 - x1) - cx;
+	const ax = 1 - cx - bx;
+	const cy = 3 * y1;
+	const by = 3 * (y2 - y1) - cy;
+	const ay = 1 - cy - by;
+	const X = (t) => ((ax * t + bx) * t + cx) * t;
+	const Y = (t) => ((ay * t + by) * t + cy) * t;
+	const dX = (t) => (3 * ax * t + 2 * bx) * t + cx;
+	return (u) => {
+		if (u <= 0) return 0;
+		if (u >= 1) return 1;
+		let t = u;
+		for (let i = 0; i < 8; i++) {
+			const e = X(t) - u;
+			if (Math.abs(e) < 1e-5) return Y(t);
+			const d = dX(t);
+			if (Math.abs(d) < 1e-6) break;
+			t -= e / d;
+		}
+		let lo = 0;
+		let hi = 1;
+		t = u;
+		for (let i = 0; i < 24; i++) {
+			const e = X(t) - u;
+			if (Math.abs(e) < 1e-5) break;
+			if (e > 0) hi = t;
+			else lo = t;
+			t = (lo + hi) / 2;
+		}
+		return Y(t);
+	};
+}
+
 function prefersReducedMotion() {
 	return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 }
@@ -1797,6 +1834,340 @@ class SearchFind {
 			if (cmds) cmds.executeCommandById('switcher:open'); // Find could not open: do what the button did before
 		} catch (err) {
 			/* nothing more to try */
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Find bar look
+//
+// Find (Menu > Find..., or the search button when "Search button opens Find" is on) is Obsidian's own bar, so it cannot be
+// built the way the other search bars are. Instead its parts are recognised and tagged, and the look and motion are done in
+// the style sheet: the bar glides in when it opens, its outline and glow follow the focus, the result count fades in once
+// something is typed (and fades out again when the box is emptied), the X inside the field turns in and away with the text,
+// the field turns red with a small nudge when nothing matches, the buttons give when pressed, and the matches in the note
+// are marked in the accent colour with a short pop when the current match moves. The Find bar also follows the note's top
+// bar: it rises into the room the bar leaves and goes back down when the bar returns, and the scrollbar strip, its arrows and
+// the page circle move with it. Nothing is listening while the setting is off, and turning it off puts the bar back as
+// Obsidian made it.
+// ---------------------------------------------------------------------------------------------------------------
+class FindStyle {
+	constructor(plugin) {
+		this.plugin = plugin;
+		this.isReady = false;
+		this.on = false;
+		this.offs = [];
+		this.items = new Map(); // the Find bar element -> { input, field, observer, none, refresh }
+		this.alignTimer = 0;
+		this.quietTimer = 0;
+		this.selfUntil = 0; // scrolls before this moment were caused by our own redraw
+		this.barsUp = null; // the top bar is away (the Find bar has moved up into its place)
+		this.barsObs = null;
+	}
+
+	// Find sits below the note's top bar. When that bar leaves (this plugin's slide, or Obsidian's hide on scroll) the Find bar rises
+	// into the space it leaves and stays there, and when the bar comes back the Find bar goes down again, over the same time and
+	// curve. The layout changes at once (the style sheet takes the room the bar had out of the Find bar's top padding) and the
+	// movement is played from the old position to the new one with transforms only, so each frame costs nothing but moving two
+	// layers: the Find bar, and the note under it, which follows it.
+	syncBarsUp(animate) {
+		const b = document.body;
+		const hidden = b.classList.contains('is-hidden-nav') || b.classList.contains('nm-bars-hidden');
+		if (hidden === this.barsUp) return;
+		const was = this.barsUp;
+		this.barsUp = hidden;
+		let bar = null;
+		let field = null;
+		let before = null;
+		if (animate && was !== null) {
+			bar = Array.from(document.querySelectorAll('.document-search-container')).find((el) => el.offsetHeight > 0) || null;
+			field = bar && (bar.querySelector('.nm-find-field') || bar.querySelector('input'));
+			if (field) before = field.getBoundingClientRect().top;
+		}
+		b.classList.toggle('nm-find-bars-up', hidden);
+		const p = this.plugin;
+		// The strip is placed below the Find bar, so it is placed again now, in the same moment (not a frame later), and it slides
+		// with the bar instead of jumping to its new place ahead of it.
+		const resync = () => {
+			for (const st of p.states.values()) if (p.syncFind(st) && !st.running) p.updateViewport(st);
+		};
+		if (before === null || !bar || !field || prefersReducedMotion()) {
+			p.findFlip = null;
+			resync();
+			return;
+		}
+		const d = before - field.getBoundingClientRect().top; // measuring here applies the new layout once
+		if (!d || !bar.animate) {
+			p.findFlip = null;
+			resync();
+			return;
+		}
+		const ms = parseFloat(b.style.getPropertyValue('--nm-bars-ms')) || 450;
+		const easing = 'cubic-bezier(0.22, 0.9, 0.25, 1)';
+		const frames = [{ transform: 'translateY(' + d + 'px)' }, { transform: 'translateY(0)' }];
+		bar.animate(frames, { duration: ms, easing });
+		const next = bar.nextElementSibling;
+		if (next && next.animate) next.animate(frames, { duration: ms, easing });
+		p.findFlip = { until: performance.now() + 250, ms, easing, fn: cubicBezier(0.22, 0.9, 0.25, 1) };
+		resync();
+	}
+
+	// In reading view Obsidian works out where each match is once and keeps those positions. If the note above them then changes
+	// height (sections are measured as they are drawn, which happens after a jump to a far-off match), every box stays where the
+	// text used to be: all of them the same distance off. So after the page has settled the saved positions are dropped and the
+	// boxes are drawn again from where the text is now. Reading view only; the editor draws its matches inside the text.
+	scheduleAlign(ms) {
+		if (!this.on) return;
+		if (this.alignTimer) clearTimeout(this.alignTimer);
+		this.alignTimer = window.setTimeout(() => {
+			this.alignTimer = 0;
+			this.align();
+		}, ms);
+	}
+
+	align() {
+		if (!this.on || !this.items.size || this.plugin._unloaded) return;
+		try {
+			const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
+			if (!view || !view.getMode || view.getMode() !== 'preview') return;
+			const rd = view.previewMode && view.previewMode.renderer;
+			if (!rd || !Array.isArray(rd.sections) || typeof rd.queueRender !== 'function') return;
+			let any = false;
+			for (const sec of rd.sections) {
+				const hr = sec && sec.highlightRanges;
+				if (!hr || !hr.length) continue;
+				for (const r of hr) {
+					if (r && r.rects) {
+						r.rects = null;
+						any = true;
+					}
+				}
+			}
+			if (!any) return;
+			// The redraw must not replay the small pop on the current match, and the scroll it may cause is ours.
+			this.selfUntil = performance.now() + 400;
+			document.body.classList.add('nm-find-quiet');
+			if (this.quietTimer) clearTimeout(this.quietTimer);
+			this.quietTimer = window.setTimeout(() => {
+				this.quietTimer = 0;
+				document.body.classList.remove('nm-find-quiet');
+			}, 450);
+			rd.queueRender();
+		} catch (e) {
+			/* Obsidian built the page differently: leave the boxes as they are */
+		}
+	}
+
+	wanted() {
+		return !this.plugin._unloaded && this.isReady && this.plugin.settings.findStyle !== false;
+	}
+
+	ready() {
+		this.isReady = true;
+		this.sync();
+	}
+
+	sync() {
+		if (this.wanted()) this.start();
+		else this.stop();
+	}
+
+	start() {
+		if (this.on) return;
+		this.on = true;
+		document.body.classList.add('nm-find-look'); // the matches in the note are marked only while the look is on
+		this.barsUp = null;
+		this.syncBarsUp(false);
+		// When the keyboard is put away (the back gesture) the Find box keeps the focus and its glow, and then the next tap anywhere
+		// brings the keyboard back. So the box lets go of the focus when the keyboard goes; tapping the box asks for it again.
+		const letGo = () => {
+			const a = document.activeElement;
+			if (a && a.closest && a.closest('.document-search-container') && a.tagName === 'INPUT') a.blur();
+		};
+		const kbHide = () => window.setTimeout(letGo, 30);
+		window.addEventListener('keyboardDidHide', kbHide);
+		this.offs.push(() => window.removeEventListener('keyboardDidHide', kbHide));
+		this.barsObs = new MutationObserver(() => this.syncBarsUp(true));
+		this.barsObs.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+		const add = (type, fn) => {
+			document.addEventListener(type, fn, { capture: true });
+			this.offs.push(() => document.removeEventListener(type, fn, { capture: true }));
+		};
+		// Find puts the focus in its box as it opens, which is when a new bar is seen (before it is first drawn, so the glide-in
+		// starts with it). Typing is followed through the input event.
+		add('focusin', (e) => this.touch(e.target));
+		add('input', (e) => this.touch(e.target));
+		// When scrolling stops, check the boxes still sit on their words (ignoring scrolls our own redraw causes).
+		const onScroll = () => {
+			if (!this.items.size || performance.now() < this.selfUntil) return;
+			this.scheduleAlign(180);
+		};
+		document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+		this.offs.push(() => document.removeEventListener('scroll', onScroll, { capture: true }));
+		for (const bar of Array.from(document.querySelectorAll('.document-search-container'))) this.enhance(bar, false); // already open
+	}
+
+	stop() {
+		if (!this.on) return;
+		this.on = false;
+		document.body.classList.remove('nm-find-look', 'nm-find-bars-up');
+		if (this.barsObs) this.barsObs.disconnect();
+		this.barsObs = null;
+		this.barsUp = null;
+		for (const off of this.offs.splice(0)) off();
+		if (this.alignTimer) clearTimeout(this.alignTimer);
+		if (this.quietTimer) clearTimeout(this.quietTimer);
+		this.alignTimer = this.quietTimer = 0;
+		document.body.classList.remove('nm-find-quiet');
+		for (const [bar, it] of this.items) this.release(bar, it);
+		this.items.clear();
+	}
+
+	touch(target) {
+		const bar = target && target.closest ? target.closest('.document-search-container') : null;
+		if (!bar) return;
+		const it = this.enhance(bar, true);
+		if (it) it.refresh();
+		this.scheduleAlign(350); // typing moves to the first match, which Obsidian draws after scrolling there
+	}
+
+	// Recognises the parts of one Find bar once: the box, the field around it and the count. `animate`: it has just opened.
+	enhance(bar, animate) {
+		for (const [el, old] of this.items) {
+			if (!el.isConnected) {
+				this.release(el, old); // closed bars are forgotten
+				this.items.delete(el);
+			}
+		}
+		let it = this.items.get(bar);
+		if (it) return it;
+		const input = bar.querySelector('.document-search-input input') || bar.querySelector('input');
+		if (!input) return null;
+		const field = input.closest('.search-input-container') || input.parentElement;
+		if (!field) return null;
+		bar.classList.add('nm-find-sr');
+		field.classList.add('nm-find-field');
+		// The X inside the field, like the other search bars: it turns in when there is text in the box and clears it, and turns
+		// away when the box is empty. (Closing Find is then left to Obsidian's own close X at the end of the buttons, which the
+		// style sheet shows only while the box is empty; the branch below that closes Find is a safety net.)
+		const x = document.createElement('button');
+		x.type = 'button';
+		x.className = 'nm-find-clear';
+		setIcon(x, 'x');
+		x.addEventListener('mousedown', (e) => e.preventDefault()); // keeps the focus (and the keyboard) in the box
+		x.addEventListener('click', (e) => {
+			e.preventDefault();
+			if (input.value.length) {
+				input.value = '';
+				input.dispatchEvent(new Event('input', { bubbles: true })); // Obsidian searches again, with nothing
+				input.focus();
+			} else {
+				const close = bar.querySelector('.document-search-close-button');
+				if (close) close.click();
+			}
+		});
+		field.appendChild(x);
+		it = { input, field, x, observer: null, none: false, countEl: null, refresh: null };
+		const findCount = () => {
+			if (it.countEl && it.countEl.isConnected) return it.countEl;
+			let el = bar.querySelector('.document-search-count');
+			if (!el) {
+				// another build of the bar: the element that holds "3 / 12"
+				for (const ch of Array.from(field.children)) {
+					if (/\d+\s*\/\s*\d+/.test(ch.textContent || '')) {
+						el = ch;
+						break;
+					}
+				}
+			}
+			if (el) el.classList.add('nm-find-count');
+			it.countEl = el || null;
+			return it.countEl;
+		};
+		it.refreshNow = () => {
+			const has = input.value.length > 0;
+			const hadText = it.prevHas === true;
+			it.prevHas = has;
+			if (bar.classList.contains('nm-find-has') !== has) bar.classList.toggle('nm-find-has', has);
+			x.setAttribute('aria-label', has ? 'Clear' : 'Close Find');
+			const el = findCount();
+			const text = el ? el.textContent || '' : '';
+			if (text !== it.lastCount) {
+				it.lastCount = text;
+				this.scheduleAlign(350); // the arrows moved to another match
+			}
+			// The count fades in by itself each time Obsidian shows it; Obsidian hides it (display: none) the moment the box is
+			// emptied, which leaves nothing to fade. So the last count is remembered, and a copy of it fades out over the same spot.
+			if (has && /\d+\s*\/\s*\d+/.test(text)) it.lastShown = text;
+			else if (!has && hadText && it.lastShown) {
+				const old = it.lastShown;
+				it.lastShown = '';
+				if (!prefersReducedMotion() && field.animate) {
+					const ghost = document.createElement('span');
+					ghost.className = 'nm-find-ghost';
+					ghost.textContent = old;
+					ghost.setAttribute('aria-hidden', 'true');
+					field.appendChild(ghost);
+					const a = ghost.animate([{ opacity: 1, transform: 'translate(0, -50%)' }, { opacity: 0, transform: 'translate(6px, -50%)' }], { duration: 200, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'forwards' });
+					const gone = () => ghost.remove();
+					a.onfinish = gone;
+					a.oncancel = gone;
+				}
+			}
+			const m = /(\d+)\s*\/\s*(\d+)/.exec(text);
+			// "0 / 0" is what Obsidian writes when nothing matches; it also puts mod-no-match on the box.
+			const none = has && (!!bar.querySelector('.mod-no-match') || (m ? Number(m[2]) === 0 : /\bno (results|matches)\b/i.test(text)));
+			if (none !== it.none) {
+				it.none = none;
+				bar.classList.toggle('nm-find-none', none);
+				if (none && !prefersReducedMotion() && field.animate) {
+					field.animate(
+						[{ transform: 'translateX(0)' }, { transform: 'translateX(-4px)' }, { transform: 'translateX(4px)' }, { transform: 'translateX(-2px)' }, { transform: 'translateX(0)' }],
+						{ duration: 280, easing: 'ease-out' }
+					);
+				}
+			}
+		};
+		// Typing, the count changing and the bar's classes changing can all arrive in a burst: they are folded into one look per frame.
+		let raf = 0;
+		it.refresh = () => {
+			if (raf) return;
+			raf = requestAnimationFrame(() => {
+				raf = 0;
+				if (it.dead) return;
+				it.refreshNow();
+			});
+		};
+		it.cancel = () => {
+			it.dead = true;
+			if (raf) cancelAnimationFrame(raf);
+			raf = 0;
+		};
+		// The count changes as matches are found; the bar is small, so watching all of it is cheap.
+		try {
+			it.observer = new MutationObserver(() => it.refresh());
+			it.observer.observe(bar, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+		} catch (e) {
+			it.observer = null;
+		}
+		this.items.set(bar, it);
+		// The field glides in. (Only the field moves: the bar itself keeps its place, because the minimap strip measures it.)
+		if (animate && !prefersReducedMotion() && field.animate) {
+			field.animate([{ opacity: 0, transform: 'translateY(-8px)' }, { opacity: 1, transform: 'translateY(0)' }], { duration: 320, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'backwards' });
+		}
+		return it;
+	}
+
+	release(bar, it) {
+		try {
+			if (it.cancel) it.cancel();
+			if (it.observer) it.observer.disconnect();
+			bar.classList.remove('nm-find-sr', 'nm-find-has', 'nm-find-none');
+			it.field.classList.remove('nm-find-field');
+			if (it.countEl) it.countEl.classList.remove('nm-find-count');
+			if (it.x) it.x.remove();
+		} catch (e) {
+			/* the bar is gone */
 		}
 	}
 }
@@ -4262,6 +4633,7 @@ class NoteMinimapPlugin extends Plugin {
 			}
 		}
 		this.settings.searchFind = this.settings.searchFind === true;
+		this.settings.findStyle = this.settings.findStyle !== false;
 		this.settings.taOn = this.settings.taOn === true;
 		this.settings.taWrap = this.settings.taWrap !== false;
 		this.settings.taPill = this.settings.taPill !== false;
@@ -4334,6 +4706,10 @@ class NoteMinimapPlugin extends Plugin {
 		// Search button opens Find: a tap on the bottom bar's search button searches the note. Off by default.
 		this.searchFind = new SearchFind(this);
 		this.app.workspace.onLayoutReady(() => this.searchFind.ready());
+
+		// The Find bar's look (the search bars' animations on Obsidian's own bar).
+		this.findStyle = new FindStyle(this);
+		this.app.workspace.onLayoutReady(() => this.findStyle.ready());
 
 		// Tab arrows: the bottom bar's arrows switch tabs. Nothing is listening while the setting is off (it is off by default).
 		this.tabArrows = new TabArrows(this);
@@ -4829,6 +5205,7 @@ class NoteMinimapPlugin extends Plugin {
 		if (this.attachments) this.attachments.stop(false);
 		if (this.tabArrows) this.tabArrows.stop();
 		if (this.searchFind) this.searchFind.stop();
+		if (this.findStyle) this.findStyle.stop();
 		if (this.noteZoom) this.noteZoom.stop();
 		if (this.rotationFix) this.rotationFix.stop();
 		this.applyNativeScrollbar();
@@ -5959,6 +6336,7 @@ class NoteMinimapPlugin extends Plugin {
 		if (this.bookmarks) this.bookmarks.sync();
 		if (this.tabArrows) this.tabArrows.sync();
 		if (this.searchFind) this.searchFind.sync();
+		if (this.findStyle) this.findStyle.sync();
 		if (this.noteZoom) this.noteZoom.sync();
 		if (this.rotationFix) this.rotationFix.sync();
 		if (this.guard) this.guard.syncSoon(); // Full Screen Guard: start or stop at once, apply a changed value after a pause (nothing while it is off)
@@ -6296,7 +6674,10 @@ class NoteMinimapPlugin extends Plugin {
 			for (const en of entries) {
 				if (en.target !== st.roContent) {
 					st.cvDirty = true;
-					this.syncFind(st); // the note or its area changed size: the Find bar may have opened, closed or grown
+					// The note or its area changed size: the Find bar may have opened, closed or grown. Placed right here, in the same
+					// frame as the resize: the strip's top is a share of the note's height, so one frame late it showed the wrong place and
+					// was corrected on the next, which is what made the strip and its arrows shake while the keyboard slid.
+					this.syncFind(st);
 					break;
 				}
 			}
@@ -6321,6 +6702,10 @@ class NoteMinimapPlugin extends Plugin {
 		this.unbind(st);
 		if (st.ro) st.ro.disconnect();
 		if (st.mo) st.mo.disconnect();
+		if (st.findRaf) cancelAnimationFrame(st.findRaf);
+		if (st.findRaf2) cancelAnimationFrame(st.findRaf2);
+		if (st.findRetry) clearTimeout(st.findRetry);
+		st.findRaf = st.findRaf2 = st.findRetry = 0;
 		if (st.pageTimer) clearTimeout(st.pageTimer);
 		if (st.pageClearTimer) clearTimeout(st.pageClearTimer);
 		this.pageDropAnim(st);
@@ -8165,6 +8550,8 @@ class NoteMinimapPlugin extends Plugin {
 		st.pageTxt = null;
 		st.pageSub = null;
 		st.pageY0 = null;
+		st.pageYT = null;
+		st.pageCush = 0;
 		this.pageSet(st, info, false);
 		this.pageMove(st, vpTop, vpH, performance.now(), true);
 		void st.pageEl.offsetWidth; // so the pop starts from its resting place
@@ -8256,20 +8643,66 @@ class NoteMinimapPlugin extends Plugin {
 	}
 
 	pageMove(st, vpTop, vpH, now, fresh) {
+		// Where the strip is and how tall the note's area is were measured when the circle came; if the strip has been resized or has
+		// moved since (the keyboard sliding, the strip following the Find bar), they are read again on every move, so the circle
+		// stays level with the thumb instead of where the strip used to be.
+		if (!st.pageGeo) {
+			st.pageOff = st.el.offsetTop;
+			st.pageHostH = st.host.clientHeight;
+		}
 		if (!fresh && now - (st.pageCalcT || 0) > 70) {
 			st.pageCalcT = now;
 			const info = this.pageInfo(st);
 			if (info) this.pageSet(st, info, true);
 		}
 		const room = Math.max(0, (st.pageHostH || 0) - st.pageSize - 4);
-		// Rounded to a whole device pixel, not a whole CSS pixel: on a 2.75x screen a CSS-pixel step is nearly 3 pixels
-		// and the bubble visibly stair-steps while the thumb (which is not rounded) glides.
+		const target = Math.max(0, Math.min(room, st.pageOff + vpTop + vpH / 2 - st.pageSize / 2));
+		// A cushion for sudden jumps. When the phone is busy (the note re-measured, the Find bar moving the strip) the thumb can sit
+		// still for several frames and then leap tens of pixels; the circle used to copy that leap. A jump of more than a few
+		// frames' worth of ordinary scrolling is not shown at once: the circle stays where it was and eases across the gap in about
+		// a fifth of a second. Ordinary scrolling and a thumb under the finger are never delayed: they move by small steps (or are
+		// the finger itself), so nothing here touches them.
+		const prev = st.pageYT;
+		st.pageYT = target;
+		if (prev != null && !fresh && !st.dragging && !st.touching && Math.abs(target - prev) > 24 && !this.reducedMotion()) {
+			st.pageCush = (st.pageCush || 0) + (prev - target);
+			this.pageCushRun(st);
+		}
+		this.pageDraw(st);
+	}
+
+	// Puts the circle at its target plus whatever is left of the cushion. Rounded to a whole device pixel, not a whole CSS pixel:
+	// on a 2.75x screen a CSS-pixel step is nearly 3 pixels and the circle visibly stair-steps while the thumb (which is not
+	// rounded) glides.
+	pageDraw(st) {
+		if (!st.pageEl || st.pageYT == null) return;
 		const dpr = window.devicePixelRatio || 1;
-		const y = Math.round(Math.max(0, Math.min(room, st.pageOff + vpTop + vpH / 2 - st.pageSize / 2)) * dpr) / dpr;
+		const y = Math.round((st.pageYT + (st.pageCush || 0)) * dpr) / dpr;
 		if (st.pageY0 !== y) {
 			st.pageY0 = y;
 			st.pageEl.style.transform = 'translate3d(0,' + y + 'px,0)';
 		}
+	}
+
+	// Lets the cushion drain on its own clock (about 70 ms to shrink by a factor of e), whether or not the thumb moves meanwhile.
+	pageCushRun(st) {
+		if (st.pageCushOn) return;
+		st.pageCushOn = true;
+		let last = performance.now();
+		const tick = (t) => {
+			const dt = Math.min(0.05, Math.max(0, (t - last) / 1000));
+			last = t;
+			st.pageCush = (st.pageCush || 0) * Math.exp(-dt / 0.07);
+			if (st.dead || !st.pageOn || Math.abs(st.pageCush) < 0.4) {
+				st.pageCush = 0;
+				st.pageCushOn = false;
+				if (!st.dead) this.pageDraw(st);
+				return;
+			}
+			this.pageDraw(st);
+			requestAnimationFrame(tick);
+		};
+		requestAnimationFrame(tick);
 	}
 
 	// One reused media query (its .matches is always live) instead of a new one on every call.
@@ -8391,23 +8824,108 @@ class NoteMinimapPlugin extends Plugin {
 	// and page bubble with it) now starts just below the bar and is that much shorter; when Find closes it goes back.
 	// The bar is measured, not assumed, so it follows the bar's real height (the Replace row makes it taller) and works the
 	// same on any phone, tablet or desktop. Returns true when the offset changed.
+	// Puts the strip's offset below the Find bar in place. When the Find bar is sliding with the top bar the offset is walked from
+	// where it was to where it goes, frame by frame, along the bar's own curve: the strip's top edge follows the Find bar and its
+	// bottom end stays where it is, so nothing in the strip jumps (sliding the whole strip instead threw its bottom arrow down or up
+	// by the bar's travel and drew it back). The thumb, the arrows and the page circle are placed from the strip's real size each
+	// frame, so they stay level with it.
+	applyFind(st, v) {
+		st.findApplied = v;
+		st.el.style.setProperty('--nm-find', v + 'px');
+		st.el.toggleClass('nm-find', v > 0);
+	}
+
+	findTween(st, to, flip) {
+		if (st.findRaf2) cancelAnimationFrame(st.findRaf2);
+		st.findRaf2 = 0;
+		const from = st.findApplied != null ? st.findApplied : 0;
+		if (!flip || !flip.fn || from === to || this.reducedMotion()) {
+			this.applyFind(st, to);
+			st.pageGeo = null;
+			return;
+		}
+		const t0 = performance.now();
+		st.pageGeo = null; // the page circle reads the strip's place afresh while it moves
+		const step = () => {
+			st.findRaf2 = 0;
+			if (st.dead) return;
+			const u = Math.min(1, (performance.now() - t0) / flip.ms);
+			this.applyFind(st, u >= 1 ? to : from + (to - from) * flip.fn(u));
+			st.mx = null;
+			st.rect = null;
+			st.cvDirty = true;
+			this.updateViewport(st);
+			if (u < 1) st.findRaf2 = requestAnimationFrame(step);
+		};
+		step();
+	}
+
+	// Resizes arrive in bursts (the keyboard sliding up, the Find bar opening). Measuring layout inside each one made every step
+	// of that slide force a layout; now it is measured once per frame.
+	queueSyncFind(st) {
+		if (!st || st.dead || st.findRaf) return;
+		st.findRaf = requestAnimationFrame(() => {
+			st.findRaf = 0;
+			if (st.dead) return;
+			if (this.syncFind(st) && !st.running) this.updateViewport(st);
+		});
+	}
+
 	syncFind(st) {
 		if (!st || st.dead || !st.el) return false;
+		const now = performance.now();
+		if (st.findLockUntil && now < st.findLockUntil) return false; // it kept changing: left alone for a moment
 		let f = st.findEl;
 		if (!f || !f.isConnected) f = st.findEl = st.host.querySelector('.document-search-container');
 		let px = 0;
 		if (f && f.offsetHeight) {
-			const cur = st.findPx || 0;
+			const cur = st.findApplied != null ? st.findApplied : st.findPx || 0; // the offset the style sheet is using right now
 			const top = parseFloat(getComputedStyle(st.el).top); // where the strip sits now, with the offset already in it
 			if (Number.isFinite(top)) {
-				const bottom = f.getBoundingClientRect().bottom - st.host.getBoundingClientRect().top;
+				// Where the bar sits by layout: while it slides up or down (see FindStyle.syncBarsUp) it carries a transform, which
+				// must not be measured, or the strip is placed from where the bar happens to be at that moment.
+				let slide = 0;
+				try {
+					const tf = getComputedStyle(f).transform;
+					if (tf && tf !== 'none') slide = new DOMMatrixReadOnly(tf).m42 || 0;
+				} catch (e) {
+					slide = 0;
+				}
+				const bottom = f.getBoundingClientRect().bottom - slide - st.host.getBoundingClientRect().top;
 				px = Math.max(0, Math.ceil(bottom + 8 - (top - cur)));
+				px = Math.min(px, Math.round(st.host.clientHeight * 0.4)); // never more than a sane share of the note
 			}
 		}
-		if (px === (st.findPx || 0)) return false;
+		if (px === (st.findPx || 0)) {
+			st.findHostH = st.host.clientHeight;
+			return false;
+		}
+		// The offset moves the strip, which can change what is measured. If it changes again and again in a second, something is
+		// feeding back (a theme, another plugin): stop adjusting for two seconds instead of looping.
+		// A change that comes with the note changing height (the keyboard sliding, a rotation) is expected, however many there are.
+		// Only changes with no such reason are counted.
+		const hostH = st.host.clientHeight;
+		const explained = st.findHostH !== hostH;
+		st.findHostH = hostH;
+		if (explained) st.findLog = [];
+		else {
+			st.findLog = (st.findLog || []).filter((t) => now - t < 1000);
+			st.findLog.push(now);
+			if (st.findLog.length > 6) {
+				st.findLockUntil = now + 2000;
+				st.findLog = [];
+				// When the pause ends the strip is placed again, so it is never left where it was when the pause began.
+				if (st.findRetry) clearTimeout(st.findRetry);
+				st.findRetry = window.setTimeout(() => {
+					st.findRetry = 0;
+					if (!st.dead && this.syncFind(st) && !st.running) this.updateViewport(st);
+				}, 2050);
+				return false;
+			}
+		}
+		const flip = this.findFlip && now < this.findFlip.until ? this.findFlip : null;
 		st.findPx = px;
-		st.el.style.setProperty('--nm-find', px + 'px');
-		st.el.toggleClass('nm-find', px > 0);
+		this.findTween(st, px, flip);
 		// The strip's size changed: whatever was measured from it is read again, as after any resize.
 		st.mx = null;
 		st.rect = null;
@@ -8422,7 +8940,7 @@ class NoteMinimapPlugin extends Plugin {
 			st.mo = new MutationObserver(() => {
 				st.findEl = null;
 				this.watchFind(st);
-				if (this.syncFind(st) && !st.running) this.updateViewport(st);
+				this.queueSyncFind(st);
 			});
 		}
 		for (const el of [st.host, ...Array.from(st.host.children)]) {
@@ -9755,6 +10273,15 @@ class MinimapSettingTab extends PluginSettingTab {
 					await p.saveSettings();
 				})
 			);
+		new Setting(containerEl)
+			.setName('Find bar look')
+			.setDesc('Gives the Find bar the look and motion of the search bars: it glides in, glows with an accent ring when you type, fades its count in, turns red when nothing matches, and the matches in the note are marked in the accent colour. The X inside the bar clears what you typed, or closes Find when the box is empty.')
+			.addToggle((t) =>
+				t.setValue(p.settings.findStyle !== false).onChange(async (v) => {
+					p.settings.findStyle = v;
+					await p.saveSettings();
+				})
+			);
 
 		styleFolds.sb = fold(p.settings.style === 'scrollbar');
 		host = styleFolds.sb.inner;
@@ -10977,6 +11504,7 @@ NoteMinimapPlugin.FullScreenGuard = FullScreenGuard;
 NoteMinimapPlugin.PageBookmarks = PageBookmarks;
 NoteMinimapPlugin.TabArrows = TabArrows;
 NoteMinimapPlugin.SearchFind = SearchFind;
+NoteMinimapPlugin.FindStyle = FindStyle;
 NoteMinimapPlugin.NoteZoom = NoteZoom;
 module.exports = NoteMinimapPlugin;
 

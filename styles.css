@@ -2100,7 +2100,7 @@ body.nm-rgf-reveal .mobile-toolbar {
 
 @supports (color: color-mix(in srgb, red 50%, transparent)) {
 	.nm-sr-field:focus-within {
-		box-shadow: 0 6px 20px -8px color-mix(in srgb, var(--interactive-accent) 55%, transparent), 0 0 0 1px color-mix(in srgb, var(--interactive-accent) 22%, transparent);
+		box-shadow: 0 2px 6px -3px color-mix(in srgb, var(--interactive-accent) 45%, transparent), 0 0 0 1px color-mix(in srgb, var(--interactive-accent) 12%, transparent);
 	}
 }
 
@@ -2465,4 +2465,276 @@ body.nm-rgf-reveal .mobile-toolbar {
 body.is-mobile .nm-att-row {
 	min-height: 40px;
 	font-size: var(--font-ui-medium);
+}
+
+/* ---- Find bar: the look and motion of the search bars (see FindStyle) ----------------------------------------------------
+   Obsidian's own bar, so only its parts are styled, and in the way Obsidian builds it: the field is a wrapper (same shape as the
+   box, no border of its own) around the <input> (which carries the border) and the count (positioned over the box's right end,
+   centred with its own transform, which the count's motion keeps). Everything is one-shot, never a loop. */
+.document-search-container.nm-find-sr .nm-find-field {
+	transition: box-shadow 320ms cubic-bezier(0.2, 0.8, 0.2, 1), transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.document-search-container.nm-find-sr .nm-find-field input {
+	transition: border-color 220ms ease, background-color 220ms ease;
+}
+
+/* The search icon is drawn by Obsidian from --search-icon-color. */
+.document-search-container.nm-find-sr .nm-find-field:before {
+	transition: background-color 160ms ease;
+}
+
+.document-search-container.nm-find-sr .nm-find-field:focus-within {
+	--search-icon-color: var(--interactive-accent);
+	transform: translateY(-1px);
+}
+
+/* Focus: a thin accent ring around the field (drawn on the field, because the box may have no border of its own for a colour to
+   go on) with the tight glow outside it. The box's own border goes clear, so the ring is the only outline. */
+.document-search-container.nm-find-sr .nm-find-field input:focus,
+.document-search-container.nm-find-sr .nm-find-field input:focus-visible {
+	border-color: transparent;
+	box-shadow: none;
+	outline: none;
+}
+
+.document-search-container.nm-find-sr .nm-find-field:focus-within {
+	box-shadow: 0 0 0 1px var(--interactive-accent);
+}
+
+@supports (color: color-mix(in srgb, red 50%, transparent)) {
+	.document-search-container.nm-find-sr .nm-find-field:focus-within {
+		box-shadow: 0 0 0 1px var(--interactive-accent), 0 2px 6px -3px color-mix(in srgb, var(--interactive-accent) 45%, transparent);
+	}
+}
+
+/* The count fades in each time Obsidian shows it (it is hidden while the box is empty). */
+.document-search-container.nm-find-sr .nm-find-count {
+	white-space: nowrap;
+	transition: color 160ms ease;
+	animation: nm-find-count-in 220ms cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
+}
+
+@keyframes nm-find-count-in {
+	from {
+		opacity: 0;
+		transform: translate(6px, -50%);
+	}
+	to {
+		opacity: 1;
+		transform: translate(0, -50%);
+	}
+}
+
+/* Nothing matches: the ring, the glow and the count turn to the error colour (the field also gives a small nudge). */
+.document-search-container.nm-find-sr.nm-find-none .nm-find-field:focus-within {
+	--search-icon-color: var(--text-error);
+	box-shadow: 0 0 0 1px var(--text-error);
+}
+
+.document-search-container.nm-find-sr.nm-find-none .nm-find-count {
+	color: var(--text-error);
+}
+
+@supports (color: color-mix(in srgb, red 50%, transparent)) {
+	.document-search-container.nm-find-sr.nm-find-none .nm-find-field:focus-within {
+		box-shadow: 0 0 0 1px var(--text-error), 0 2px 6px -3px color-mix(in srgb, var(--text-error) 45%, transparent);
+	}
+}
+
+/* While the note's top bar is away the Find bar takes the room the bar had (see FindStyle: syncBarsUp plays the movement). */
+body.nm-find-bars-up.is-mobile .document-search-container {
+	padding-top: calc(var(--safe-area-inset-top, 0px) + var(--size-4-3));
+}
+
+/* The X inside the field (see FindStyle): the same round button as the other search bars, and it moves like theirs: it turns in
+   when there is text in the box and turns away when the box is empty, as the result count fades in and out. It clears the box.
+   While the box is empty Obsidian's own close X (outside the field, at the end of the buttons) is shown instead, so Find can
+   still be closed; it folds away as the X in the field turns in. The count moves over to make room. */
+.document-search-container.nm-find-sr .document-search-close-button {
+	opacity: 1;
+	transition: opacity 160ms ease, transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 120ms ease;
+}
+
+/* It swaps places with the X in the field without moving anything else: it keeps its room, so the bar never re-flows (a bar
+   that changes width every frame is what made the first version of this stutter). */
+.document-search-container.nm-find-sr.nm-find-has .document-search-close-button {
+	opacity: 0;
+	transform: scale(0.5) rotate(90deg);
+	pointer-events: none;
+}
+
+.document-search-container.nm-find-sr .nm-find-clear {
+	position: absolute;
+	inset-inline-end: 6px;
+	top: 50%;
+	transform: translateY(-50%);
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 34px;
+	height: 34px;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	border-radius: 50%;
+	background: var(--background-modifier-hover);
+	box-shadow: none;
+	color: var(--text-muted);
+	cursor: pointer;
+	transition: background-color 120ms ease, color 120ms ease, transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.document-search-container.nm-find-sr .nm-find-clear {
+	opacity: 0;
+	transform: translateY(-50%) scale(0.5) rotate(-90deg);
+	pointer-events: none;
+	transition: opacity 160ms ease, transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 120ms ease, color 120ms ease;
+}
+
+.document-search-container.nm-find-sr.nm-find-has .nm-find-clear {
+	opacity: 1;
+	transform: translateY(-50%);
+	pointer-events: auto;
+}
+
+.document-search-container.nm-find-sr.nm-find-has .nm-find-clear:active {
+	background: var(--background-modifier-active-hover);
+	color: var(--text-normal);
+	transform: translateY(-50%) scale(0.9);
+}
+
+/* The real count is hidden the moment the box is emptied (Obsidian only hides it a moment later), so the copy below is the only one
+   on screen while it fades out. */
+.document-search-container.nm-find-sr:not(.nm-find-has) .nm-find-count {
+	visibility: hidden;
+}
+
+/* The copy of the count that fades out when the box is emptied (made by the script; Obsidian hides the real one at once). */
+.document-search-container.nm-find-sr .nm-find-ghost {
+	position: absolute;
+	top: 50%;
+	inset-inline-end: 48px;
+	transform: translateY(-50%);
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+	pointer-events: none;
+}
+
+.document-search-container.nm-find-sr .nm-find-clear svg {
+	width: 16px;
+	height: 16px;
+}
+
+.document-search-container.nm-find-sr .nm-find-count {
+	inset-inline-end: 48px;
+}
+
+.document-search-container.nm-find-sr .nm-find-field input:not(:placeholder-shown) {
+	padding-inline-end: 112px;
+}
+
+/* Previous / next / close give a little when pressed. */
+.document-search-container.nm-find-sr .document-search-button {
+	transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 120ms ease;
+}
+
+.document-search-container.nm-find-sr .document-search-button:active,
+.document-search-container.nm-find-sr .document-search-close-button:active {
+	transform: scale(0.9);
+}
+
+/* The matches in the note, marked like the words of the search bars: soft accent fill with a line under it; the current one is
+   stronger, has a thin ring, and gives one small pop each time it moves. In the editor Obsidian marks the current match only
+   (span.cm-highlight with obsidian-search-match-highlight); in reading view it draws every match as a box over the text
+   (.search-highlight) and the current one has is-active. (Only while the Find bar look is on: <body> carries nm-find-look then.)
+
+   Made cheap to draw, with the same look as before: Obsidian redraws every reading-view box each time the note scrolls or the
+   keyboard moves the page, and with many matches that is a lot of boxes. So the line under a match is a flat gradient instead of
+   an inset shadow, the native outer shadow and blend are switched off, nothing blurs or spreads, and the pop on the current
+   match is a scale (which the phone's graphics chip does by itself) instead of an animated shadow. */
+.nm-find-look span.cm-highlight.obsidian-search-match-highlight,
+.nm-find-look .markdown-rendered .search-highlight > div {
+	border-radius: 3px;
+	box-shadow: none;
+	mix-blend-mode: normal;
+	opacity: 1;
+	background-color: rgba(255, 196, 0, 0.35);
+	background-image: linear-gradient(rgba(255, 196, 0, 0.9), rgba(255, 196, 0, 0.9));
+	background-size: 100% 2px;
+	background-position: left bottom;
+	background-repeat: no-repeat;
+}
+
+.nm-find-look span.cm-highlight.obsidian-search-match-highlight,
+.nm-find-look .markdown-rendered .search-highlight > div.is-active {
+	background-color: rgba(255, 196, 0, 0.6);
+	background-image: linear-gradient(rgba(255, 196, 0, 1), rgba(255, 196, 0, 1));
+	outline: 1px solid rgba(255, 196, 0, 0.9);
+}
+
+.nm-find-look .markdown-rendered .search-highlight > div.is-active {
+	animation: nm-find-pop 360ms ease-out 1;
+}
+
+@keyframes nm-find-pop {
+	from {
+		transform: scale(1.12);
+	}
+	to {
+		transform: scale(1);
+	}
+}
+
+@supports (color: color-mix(in srgb, red 50%, transparent)) {
+	.nm-find-look span.cm-highlight.obsidian-search-match-highlight,
+	.nm-find-look .markdown-rendered .search-highlight > div {
+		background-color: color-mix(in srgb, var(--interactive-accent) 30%, transparent);
+		background-image: linear-gradient(var(--interactive-accent), var(--interactive-accent));
+	}
+
+	.nm-find-look span.cm-highlight.obsidian-search-match-highlight,
+	.nm-find-look .markdown-rendered .search-highlight > div.is-active {
+		background-color: color-mix(in srgb, var(--interactive-accent) 60%, transparent);
+		outline: 1px solid var(--interactive-accent);
+	}
+
+	/* In the editor the one current match is an inline piece of text, which cannot scale: its fill settles instead. */
+	.nm-find-look span.cm-highlight.obsidian-search-match-highlight {
+		animation: nm-find-flash 360ms ease-out 1;
+	}
+
+	@keyframes nm-find-flash {
+		from {
+			background-color: color-mix(in srgb, var(--interactive-accent) 90%, transparent);
+		}
+		to {
+			background-color: color-mix(in srgb, var(--interactive-accent) 60%, transparent);
+		}
+	}
+}
+
+.nm-find-look.nm-find-quiet .markdown-rendered .search-highlight > div.is-active {
+	animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.document-search-container.nm-find-sr .nm-find-field,
+	.document-search-container.nm-find-sr .nm-find-field input,
+	.document-search-container.nm-find-sr .nm-find-field:before,
+	.document-search-container.nm-find-sr .nm-find-clear,
+	.document-search-container.nm-find-sr .document-search-close-button,
+	.document-search-container.nm-find-sr .nm-find-count,
+	.document-search-container.nm-find-sr .document-search-button,
+	.document-search-container.nm-find-sr .document-search-close-button {
+		transition: none;
+	}
+
+	.document-search-container.nm-find-sr .nm-find-count,
+	.nm-find-look span.cm-highlight.obsidian-search-match-highlight,
+	.nm-find-look .markdown-rendered .search-highlight > div.is-active {
+		animation: none;
+	}
 }
