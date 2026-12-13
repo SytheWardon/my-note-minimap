@@ -17,7 +17,7 @@
 	position: absolute;
 	top: var(--nm-top, 5%);
 	width: var(--nm-width, 15%);
-	height: var(--nm-height, 60%);
+	height: calc(var(--nm-height, 60%) + var(--nm-kb, 0px));
 	z-index: 30;
 	overflow: hidden;
 	cursor: pointer;
@@ -43,6 +43,9 @@
 	left: auto;
 	right: var(--nm-edge, 0px);
 }
+/* --nm-kb: when the keyboard opens or closes the note changes height in one step, which would make the strip's bottom end (and its
+   arrow) jump. The script holds the strip at its old size by adding the change here, then walks it to 0 along the keyboard's own
+   motion (see kbGlide). It is 0, so nothing, at all other times. */
 /* While Obsidian's Find bar is open, the strip starts below it (see syncFind): --nm-find is how far down it is moved. The strip is
    shorter by the same amount, so its bottom end stays where it was. The minimap with its automatic height is anchored at
    the bottom, so for it moving the top is enough. */
@@ -52,7 +55,7 @@
 
 .note-minimap.nm-find.nm-scrollbar,
 .note-minimap.nm-find.nm-sized {
-	height: calc(var(--nm-height, 60%) - var(--nm-find, 0px));
+	height: calc(var(--nm-height, 60%) - var(--nm-find, 0px) + var(--nm-kb, 0px));
 }
 
 /* The minimap stretches between the header and the bottom bar (the scrollbar sizes itself instead). */
@@ -399,7 +402,7 @@
 .note-minimap.nm-scrollbar .note-minimap-viewport {
 	border: none;
 	width: var(--nm-thumb, 18px);
-	background: var(--nm-thumb-color, var(--text-accent));
+	background: var(--nm-thumb-color, var(--interactive-accent));
 	opacity: var(--nm-thumb-opacity, 0.75);
 	border-radius: var(--nm-thumb-radius, 999px);
 	box-shadow: var(--nm-thumb-shadow, none);
@@ -503,7 +506,7 @@
 	position: absolute;
 	inset: calc(var(--nm-arrow, 24px) * 0.17) clamp(2px, calc(var(--nm-width, 64px) * 0.14), 10px);
 	border-radius: 999px;
-	background: var(--nm-thumb-color, var(--text-accent));
+	background: var(--nm-thumb-color, var(--interactive-accent));
 	opacity: 0;
 	transform: scale(0.6, 0.75);
 	transition: opacity 0.3s ease 0.05s, transform 0.42s cubic-bezier(0.4, 0, 0.2, 1) 0.05s;
@@ -529,8 +532,8 @@
 .note-minimap.nm-scrollbar.note-minimap-right .nm-arrow::after { left: calc(100% - 3px - var(--nm-thumb, 18px) / 2); }
 .note-minimap.nm-scrollbar.note-minimap-left .nm-arrow::after { left: calc(3px + var(--nm-thumb, 18px) / 2); }
 
-.note-minimap.nm-scrollbar .nm-arrow-up::after { border-bottom: calc(var(--nm-glyph, 12px) * 0.55) solid var(--nm-thumb-color, var(--text-accent)); }
-.note-minimap.nm-scrollbar .nm-arrow-down::after { border-top: calc(var(--nm-glyph, 12px) * 0.55) solid var(--nm-thumb-color, var(--text-accent)); }
+.note-minimap.nm-scrollbar .nm-arrow-up::after { border-bottom: calc(var(--nm-glyph, 12px) * 0.55) solid var(--nm-thumb-color, var(--interactive-accent)); }
+.note-minimap.nm-scrollbar .nm-arrow-down::after { border-top: calc(var(--nm-glyph, 12px) * 0.55) solid var(--nm-thumb-color, var(--interactive-accent)); }
 
 /* Pressed: the pill pops open with a little overshoot and the glyph glides to its middle,
    pushing a touch in its direction of travel. Layers are only promoted while pressed. */
@@ -725,9 +728,10 @@ html body.nm-animate-bars.is-hidden-nav.is-phone.is-floating-nav .mod-root .work
 	color: var(--text-accent);
 }
 
-/* The header button takes the scrollbar's colour (set on <body> by the script when a custom colour is chosen). */
+/* The header button takes the scrollbar's colour: the colour chosen under Colour, or with Auto the theme's interactive accent,
+   the same colour the Find bar and the rest of the plugin use (set on <body> by the script when a custom colour is chosen). */
 .view-action.nm-hand-btn.is-active {
-	color: var(--nm-btn-color, var(--text-accent));
+	color: var(--nm-btn-color, var(--interactive-accent));
 }
 
 .nm-hand-btn {
@@ -1639,7 +1643,7 @@ html body.nm-hold-lite.nm-hold-lite .workspace-tab-header-container {
 	gap: 6px;
 	line-height: 38px;
 	white-space: nowrap;
-	background: var(--nm-page-bg, var(--text-accent));
+	background: var(--nm-page-bg, var(--interactive-accent));
 	color: var(--nm-page-fg, var(--text-on-accent));
 	position: relative;
 	opacity: 0;
@@ -2059,18 +2063,30 @@ body.nm-rgf-reveal .mobile-toolbar {
    stay at the top, so the results can be scrolled with the search still in reach. */
 .nm-settings > .nm-sr {
 	padding: 6px 0 10px;
+	margin-bottom: 0;
+	/* The space under the bar changes at once; what is below it is then slid from its old place by script (transform, on the
+	   compositor), so no layout is recalculated on every frame of the glide. The panel behind the pinned bar fades in with the
+	   same curve, so it does not appear in one frame. */
+	background-color: transparent;
+	transition: background-color 460ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .nm-settings > .nm-sr.has-value {
 	position: sticky;
 	top: 0;
 	z-index: 4;
+	/* The fade below the bar is 28 px tall. This space is as tall, so the first result starts below the fade and is not dimmed
+	   by it; rows that scroll up still pass under the fade as before. */
+	margin-bottom: 28px;
 	background: var(--nm-sr-bg, var(--background-primary));
 }
 
-/* A soft fade under the pinned bar, so rows slide beneath it instead of being cut off by a hard edge. */
-.nm-settings > .nm-sr.has-value::after {
+/* A soft fade under the pinned bar, so rows slide beneath it instead of being cut off by a hard edge. It is always there but
+   see-through at rest, and fades in with the space under the bar. */
+.nm-settings > .nm-sr::after {
 	content: "";
+	opacity: 0;
+	transition: opacity 460ms cubic-bezier(0.22, 1, 0.36, 1);
 	position: absolute;
 	left: 0;
 	right: 0;
@@ -2078,6 +2094,10 @@ body.nm-rgf-reveal .mobile-toolbar {
 	height: 28px;
 	background: linear-gradient(to bottom, var(--nm-sr-bg, var(--background-primary)) 0%, transparent 100%);
 	pointer-events: none;
+}
+
+.nm-settings > .nm-sr.has-value::after {
+	opacity: 1;
 }
 
 .nm-sr-field {
@@ -2290,7 +2310,9 @@ body.nm-rgf-reveal .mobile-toolbar {
 	.nm-sr-count,
 	.nm-settings .nm-sr-clear,
 	.nm-bm-modal .nm-sr-clear,
-	.nm-att-view .nm-sr-clear {
+	.nm-att-view .nm-sr-clear,
+	.nm-settings > .nm-sr,
+	.nm-settings > .nm-sr::after {
 		transition: none;
 	}
 }
@@ -2679,6 +2701,10 @@ body.nm-find-bars-up.is-mobile .document-search-container {
 	animation: nm-find-pop 360ms ease-out 1;
 }
 
+.nm-find-look .markdown-rendered .search-highlight.nm-find-still > div.is-active {
+	animation: none;
+}
+
 @keyframes nm-find-pop {
 	from {
 		transform: scale(1.12);
@@ -2716,10 +2742,6 @@ body.nm-find-bars-up.is-mobile .document-search-container {
 	}
 }
 
-.nm-find-look.nm-find-quiet .markdown-rendered .search-highlight > div.is-active {
-	animation: none;
-}
-
 @media (prefers-reduced-motion: reduce) {
 	.document-search-container.nm-find-sr .nm-find-field,
 	.document-search-container.nm-find-sr .nm-find-field input,
@@ -2737,4 +2759,13 @@ body.nm-find-bars-up.is-mobile .document-search-container {
 	.nm-find-look .markdown-rendered .search-highlight > div.is-active {
 		animation: none;
 	}
+}
+
+/* ---- Rounded scrollbars everywhere in Obsidian ---- */
+/* Obsidian's Android style sets the scrollbar radius to 0, so every list, modal and settings page shows a square-ended grey bar
+   at its edge. One variable controls every one of them (the file list, the settings pages, menus, modals), so setting it here
+   rounds them all. The selector is more specific than Obsidian's own, so it wins whatever order the styles load in. */
+body.styled-scrollbars,
+body.is-android {
+	--scrollbar-radius: 999px;
 }

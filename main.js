@@ -28,7 +28,7 @@ const UPDATE_EVERY_MS = 24 * 60 * 60 * 1000; // the automatic check runs at most
 // The version of this code. It travels inside main.js, so it is always the version that is actually running (Obsidian
 // only reads manifest.json at start-up, and reading it from disk ourselves caused a hitch). Keep it equal to the
 // version in manifest.json; the release workflow refuses to publish if they differ.
-const PLUGIN_VERSION = '9.0.0';
+const PLUGIN_VERSION = '9.5.0';
 
 // 1 if version a is newer than b, -1 if older, 0 if the same ("1.2.3" style, a leading "v" is ignored).
 function cmpVer(a, b) {
@@ -47,7 +47,7 @@ const DEFAULTS = {
 	style: 'scrollbar', // 'scrollbar' or 'minimap'
 	thumbWidth: null, // px, visible thumb. null = automatic: 14 on a typical phone, nudged a little up or down with screen size
 	hitWidth: 64, // px, invisible touch area around the thumb
-	thumbColor: '', // '' = theme accent colour
+	thumbColor: '', // '' = Auto: the theme's interactive accent colour (the colour the Find bar and the rest of the plugin use)
 	thumbOpacity: 0.75,
 	shape: 'pill', // 'pill', 'rounded' or 'square'
 	showTrack: true,
@@ -105,7 +105,6 @@ const DEFAULTS = {
 	zoomMin: 100, // the smallest zoom (percent): 100 means a note can only be made bigger than normal
 	zoomMax: 300, // the largest zoom (percent)
 	searchFind: false, // a tap on the search button opens Find in the note (long press is unchanged). Off by default
-	findStyle: true, // the Find bar gets the look and motion of the other search bars
 	taOn: false, // Tab arrows (the old Tab Arrows plugin): the bottom bar's left and right arrows switch tabs. Off by default
 	taWrap: true, // from the last tab, "next" goes to the first (and the other way round)
 	taPill: true, // a small pill above the bottom bar saying which tab you are on; while on, the tab button shows a tabs icon
@@ -1499,6 +1498,22 @@ function cubicBezier(x1, y1, x2, y2) {
 	};
 }
 
+// The theme's interactive accent colour as #rrggbb: what "Auto" shows, and where the colour picker starts when you choose Custom.
+function themeAccentHex() {
+	try {
+		const el = document.createElement('span');
+		el.style.cssText = 'position:absolute;visibility:hidden;pointer-events:none;color:var(--interactive-accent)';
+		document.body.appendChild(el);
+		const col = getComputedStyle(el).color;
+		el.remove();
+		const m = /rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/.exec(col);
+		if (m) return '#' + [m[1], m[2], m[3]].map((n) => Number(n).toString(16).padStart(2, '0')).join('');
+	} catch (e) {
+		/* the theme could not be read */
+	}
+	return '#a32100';
+}
+
 function prefersReducedMotion() {
 	return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 }
@@ -1858,11 +1873,187 @@ class FindStyle {
 		this.on = false;
 		this.offs = [];
 		this.items = new Map(); // the Find bar element -> { input, field, observer, none, refresh }
-		this.alignTimer = 0;
-		this.quietTimer = 0;
-		this.selfUntil = 0; // scrolls before this moment were caused by our own redraw
 		this.barsUp = null; // the top bar is away (the Find bar has moved up into its place)
 		this.barsObs = null;
+		this.hooked = new Map(); // a note's renderer -> what is watching its match boxes (see hook)
+	}
+
+	// ----- keeping Obsidian's match boxes on their words ------------------------------------------------------------------
+	// In reading view Obsidian lays a box over every match. It works out where each box goes once and keeps that, so when the note
+	// then shifts (sections above are measured as they are drawn, an image or a font loads) the boxes stay where the text used to
+	// be until something makes Obsidian measure again. Here that is closed off at the source: every time Obsidian draws the boxes,
+	// the saved places of a section are thrown away if the section has moved or changed size since they were taken, so the boxes
+	// are always drawn from where the text is now; and when a section changes size, the boxes are drawn again at once, in the
+	// same frame, before anything is painted. There is no later correction to be caught.
+	activeRenderer() {
+		try {
+			const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
+			return view && view.getMode && view.getMode() === 'preview' && view.previewMode ? view.previewMode.renderer || null : null;
+		} catch (e) {
+			return null;
+		}
+	}
+
+	syncHook() {
+		if (!this.on) return;
+		let open = false;
+		for (const el of this.items.keys()) {
+			if (el.isConnected) {
+				open = true;
+				break;
+			}
+		}
+		for (const rd of Array.from(this.hooked.keys())) if (!open || !rd.previewEl || !rd.previewEl.isConnected) this.unhook(rd);
+		if (!open) return;
+		const rd = this.activeRenderer();
+		if (rd && !this.hooked.has(rd)) this.hook(rd);
+	}
+
+	hook(rd) {
+		const orig = rd.renderHighlights;
+		if (typeof orig !== 'function' || typeof rd.updateVirtualDisplay !== 'function' || !Array.isArray(rd.sections)) return;
+		const watched = new Map(); // a section's element -> the section
+		let busy = false;
+		let last = null; // the range of sections Obsidian drew boxes for most recently
+		let lastActive = null; // the match that was the current one at that time
+		const boxLayers = () => Array.from(rd.sizerEl ? rd.sizerEl.children : []).filter((c) => c.classList && c.classList.contains('search-highlight'));
+		// Draws the boxes again, from where the text is now, and moves the boxes that are already on screen to those places,
+		// instead of throwing them away and building new ones. Obsidian does all the placing (the same call it uses for every
+		// draw); only what happens to the finished boxes differs: they stay the same elements, so nothing flickers and the
+		// small pop of the current match is not played again by a refresh.
+		const refresh = () => {
+			if (!last || !rd.sizerEl) {
+				rd.updateVirtualDisplay();
+				return;
+			}
+			const olds = boxLayers();
+			rd.renderHighlights(last[0], last[1]); // this is the wrapped function: stale places are dropped, then Obsidian draws
+			const all = boxLayers();
+			if (all.length < 2) {
+				// Nothing new was drawn: if an old layer is still there it belongs to matches that are gone.
+				if (all.length === 1 && olds.length === 1 && all[0] === olds[0]) olds[0].remove();
+				return;
+			}
+			const keep = all[0];
+			const fresh = all[all.length - 1];
+			for (const extra of all.slice(1, -1)) extra.remove();
+			const a = keep.children;
+			const b = fresh.children;
+			if (a.length !== b.length) {
+				keep.remove(); // not the same set of boxes any more: the new layer stands as Obsidian drew it
+				return;
+			}
+			for (let i = 0; i < a.length; i++) {
+				const x = a[i];
+				const y = b[i];
+				for (const p of ['left', 'top', 'width', 'height']) if (x.style[p] !== y.style[p]) x.style[p] = y.style[p];
+				if (x.classList.contains('is-active') !== y.classList.contains('is-active')) x.classList.toggle('is-active');
+			}
+			fresh.remove();
+		};
+		const ro = new ResizeObserver((entries) => {
+			let changed = false;
+			for (const en of entries) {
+				const sec = watched.get(en.target);
+				if (!sec) continue;
+				const h = en.contentRect.height;
+				if (sec.nmH === undefined) {
+					sec.nmH = h; // the first report is just the size it has
+					continue;
+				}
+				if (h !== sec.nmH) {
+					sec.nmH = h;
+					sec.nmDirty = true;
+					changed = true;
+				}
+			}
+			if (!changed || busy) return;
+			let searching = false;
+			for (const sec of watched.values()) {
+				if (sec.highlightRanges && sec.highlightRanges.length) {
+					searching = true;
+					break;
+				}
+			}
+			if (!searching) return;
+			busy = true;
+			try {
+				refresh(); // draws the boxes again, from the new places, before this frame is painted
+			} catch (e) {
+				/* Obsidian built the page differently: leave them to it */
+			}
+			busy = false;
+		});
+		const self = this;
+		const wrapped = function (e, t) {
+			last = [e, t];
+			try {
+				self.freshen(rd, watched, ro, e, t);
+			} catch (err) {
+				/* draw them as Obsidian would */
+			}
+			const out = orig.call(this, e, t);
+			try {
+				// Obsidian builds every box new on every draw, so the current match's pop would play on every draw. It is kept for
+				// the moment the current match changes.
+				let active = null;
+				for (const sec of rd.sections) {
+					const hr = sec && sec.highlightRanges;
+					if (!hr) continue;
+					active = hr.find((h) => h.active) || null;
+					if (active) break;
+				}
+				const layers = boxLayers();
+				const layer = layers[layers.length - 1];
+				if (layer) layer.classList.toggle('nm-find-still', !!active && active === lastActive);
+				lastActive = active;
+			} catch (err) {
+				/* leave the boxes as Obsidian drew them */
+			}
+			return out;
+		};
+		rd.renderHighlights = wrapped;
+		this.hooked.set(rd, { ro, watched, wrapped });
+	}
+
+	freshen(rd, watched, ro, from, to) {
+		const secs = rd.sections;
+		const live = new Set();
+		const lo = Math.max(0, from - 8);
+		const hi = Math.min(secs.length - 1, to + 8);
+		for (let i = lo; i <= hi; i++) {
+			const sec = secs[i];
+			if (!sec || !sec.shown || !sec.el || !sec.el.isConnected) continue;
+			live.add(sec.el);
+			if (!watched.has(sec.el)) {
+				watched.set(sec.el, sec);
+				ro.observe(sec.el);
+			}
+			const hr = sec.highlightRanges;
+			if (!hr || !hr.length) continue;
+			const top = sec.el.offsetTop;
+			if (sec.nmDirty || (sec.nmTop !== undefined && sec.nmTop !== top)) for (const h of hr) h.rects = null;
+			sec.nmDirty = false;
+			sec.nmTop = top;
+		}
+		for (const el of Array.from(watched.keys())) {
+			if (live.has(el)) continue;
+			ro.unobserve(el);
+			watched.delete(el);
+		}
+	}
+
+	unhook(rd) {
+		const info = this.hooked.get(rd);
+		if (!info) return;
+		try {
+			if (rd.renderHighlights === info.wrapped) delete rd.renderHighlights; // back to Obsidian's own
+			info.ro.disconnect();
+			info.watched.clear();
+		} catch (e) {
+			/* already gone */
+		}
+		this.hooked.delete(rd);
 	}
 
 	// Find sits below the note's top bar. When that bar leaves (this plugin's slide, or Obsidian's hide on scroll) the Find bar rises
@@ -1912,54 +2103,8 @@ class FindStyle {
 		resync();
 	}
 
-	// In reading view Obsidian works out where each match is once and keeps those positions. If the note above them then changes
-	// height (sections are measured as they are drawn, which happens after a jump to a far-off match), every box stays where the
-	// text used to be: all of them the same distance off. So after the page has settled the saved positions are dropped and the
-	// boxes are drawn again from where the text is now. Reading view only; the editor draws its matches inside the text.
-	scheduleAlign(ms) {
-		if (!this.on) return;
-		if (this.alignTimer) clearTimeout(this.alignTimer);
-		this.alignTimer = window.setTimeout(() => {
-			this.alignTimer = 0;
-			this.align();
-		}, ms);
-	}
-
-	align() {
-		if (!this.on || !this.items.size || this.plugin._unloaded) return;
-		try {
-			const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
-			if (!view || !view.getMode || view.getMode() !== 'preview') return;
-			const rd = view.previewMode && view.previewMode.renderer;
-			if (!rd || !Array.isArray(rd.sections) || typeof rd.queueRender !== 'function') return;
-			let any = false;
-			for (const sec of rd.sections) {
-				const hr = sec && sec.highlightRanges;
-				if (!hr || !hr.length) continue;
-				for (const r of hr) {
-					if (r && r.rects) {
-						r.rects = null;
-						any = true;
-					}
-				}
-			}
-			if (!any) return;
-			// The redraw must not replay the small pop on the current match, and the scroll it may cause is ours.
-			this.selfUntil = performance.now() + 400;
-			document.body.classList.add('nm-find-quiet');
-			if (this.quietTimer) clearTimeout(this.quietTimer);
-			this.quietTimer = window.setTimeout(() => {
-				this.quietTimer = 0;
-				document.body.classList.remove('nm-find-quiet');
-			}, 450);
-			rd.queueRender();
-		} catch (e) {
-			/* Obsidian built the page differently: leave the boxes as they are */
-		}
-	}
-
 	wanted() {
-		return !this.plugin._unloaded && this.isReady && this.plugin.settings.findStyle !== false;
+		return !this.plugin._unloaded && this.isReady; // the Find bar look is always on: there is no setting for it
 	}
 
 	ready() {
@@ -1997,13 +2142,6 @@ class FindStyle {
 		// starts with it). Typing is followed through the input event.
 		add('focusin', (e) => this.touch(e.target));
 		add('input', (e) => this.touch(e.target));
-		// When scrolling stops, check the boxes still sit on their words (ignoring scrolls our own redraw causes).
-		const onScroll = () => {
-			if (!this.items.size || performance.now() < this.selfUntil) return;
-			this.scheduleAlign(180);
-		};
-		document.addEventListener('scroll', onScroll, { capture: true, passive: true });
-		this.offs.push(() => document.removeEventListener('scroll', onScroll, { capture: true }));
 		for (const bar of Array.from(document.querySelectorAll('.document-search-container'))) this.enhance(bar, false); // already open
 	}
 
@@ -2011,14 +2149,11 @@ class FindStyle {
 		if (!this.on) return;
 		this.on = false;
 		document.body.classList.remove('nm-find-look', 'nm-find-bars-up');
+		for (const rd of Array.from(this.hooked.keys())) this.unhook(rd);
 		if (this.barsObs) this.barsObs.disconnect();
 		this.barsObs = null;
 		this.barsUp = null;
 		for (const off of this.offs.splice(0)) off();
-		if (this.alignTimer) clearTimeout(this.alignTimer);
-		if (this.quietTimer) clearTimeout(this.quietTimer);
-		this.alignTimer = this.quietTimer = 0;
-		document.body.classList.remove('nm-find-quiet');
 		for (const [bar, it] of this.items) this.release(bar, it);
 		this.items.clear();
 	}
@@ -2028,7 +2163,7 @@ class FindStyle {
 		if (!bar) return;
 		const it = this.enhance(bar, true);
 		if (it) it.refresh();
-		this.scheduleAlign(350); // typing moves to the first match, which Obsidian draws after scrolling there
+		this.syncHook(); // the match boxes are watched from the moment Find is used
 	}
 
 	// Recognises the parts of one Find bar once: the box, the field around it and the count. `animate`: it has just opened.
@@ -2094,8 +2229,8 @@ class FindStyle {
 			const text = el ? el.textContent || '' : '';
 			if (text !== it.lastCount) {
 				it.lastCount = text;
-				this.scheduleAlign(350); // the arrows moved to another match
 			}
+			this.syncHook();
 			// The count fades in by itself each time Obsidian shows it; Obsidian hides it (display: none) the moment the box is
 			// emptied, which leaves nothing to fade. So the last count is remembered, and a copy of it fades out over the same spot.
 			if (has && /\d+\s*\/\s*\d+/.test(text)) it.lastShown = text;
@@ -4633,7 +4768,7 @@ class NoteMinimapPlugin extends Plugin {
 			}
 		}
 		this.settings.searchFind = this.settings.searchFind === true;
-		this.settings.findStyle = this.settings.findStyle !== false;
+		delete this.settings.findStyle; // an old switch for the Find bar look: the look is always on now
 		this.settings.taOn = this.settings.taOn === true;
 		this.settings.taWrap = this.settings.taWrap !== false;
 		this.settings.taPill = this.settings.taPill !== false;
@@ -4865,6 +5000,12 @@ class NoteMinimapPlugin extends Plugin {
 		// strip's own ResizeObserver; re-measuring and re-styling everything for them just made typing
 		// on a phone stutter.
 		this._screenKey = this.screenKey();
+		// When the keyboard last moved: a change in the note's height just after it is the keyboard (see kbGlide).
+		for (const ev of ['keyboardWillShow', 'keyboardDidShow', 'keyboardWillHide', 'keyboardDidHide']) {
+			this.registerDomEvent(window, ev, () => {
+				this.kbT = performance.now();
+			});
+		}
 		// A rotation makes Obsidian redraw the whole reading view at once; nothing may be held back from it.
 		this.registerDomEvent(window, 'resize', () => {
 			for (const st of this.states.values()) if (st.rgOn) this.ungateRender(st);
@@ -6669,6 +6810,17 @@ class NoteMinimapPlugin extends Plugin {
 			st.mx = null;
 			st.rect = null;
 			st.pageGeo = null;
+			st.pageVDirty = true;
+			// The keyboard opening or closing changes the note's height in one step; the strip's bottom end is walked to its new place
+			// instead of jumping there (the glide starts from the old size, in this same frame, before anything is drawn).
+			const hh = st.host.clientHeight;
+			const ww = st.host.clientWidth;
+			if (st.lastHostH && hh !== st.lastHostH && ww === st.lastHostW) {
+				const delta = st.lastHostH - hh;
+				if (performance.now() - (this.kbT || 0) < 800 || (this.kbT === undefined && Math.abs(delta) >= 140)) this.kbGlide(st, delta);
+			}
+			st.lastHostH = hh;
+			st.lastHostW = ww;
 			// The canvas depends on the strip's size, not on how tall the note's text is. The note's content
 			// changes height on almost every edit, so that alone must not trigger a redraw of the canvas.
 			for (const en of entries) {
@@ -6704,10 +6856,14 @@ class NoteMinimapPlugin extends Plugin {
 		if (st.mo) st.mo.disconnect();
 		if (st.findRaf) cancelAnimationFrame(st.findRaf);
 		if (st.findRaf2) cancelAnimationFrame(st.findRaf2);
+		if (st.kbRaf) cancelAnimationFrame(st.kbRaf);
 		if (st.findRetry) clearTimeout(st.findRetry);
-		st.findRaf = st.findRaf2 = st.findRetry = 0;
+		st.findRaf = st.findRaf2 = st.kbRaf = st.findRetry = 0;
 		if (st.pageTimer) clearTimeout(st.pageTimer);
 		if (st.pageClearTimer) clearTimeout(st.pageClearTimer);
+		if (st.tlRetryT) clearTimeout(st.tlRetryT);
+		st.tlRetryT = 0;
+		this.tlDrop(st);
 		this.pageDropAnim(st);
 		if (st.pwTimer) {
 			if (typeof window.cancelIdleCallback === 'function') window.cancelIdleCallback(st.pwTimer);
@@ -7567,6 +7723,7 @@ class NoteMinimapPlugin extends Plugin {
 			if (st.roContent) st.ro.unobserve(st.roContent);
 		}
 		st.roContent = null;
+		this.tlDrop(st); // the animation is tied to this scroller
 		st.scroller.removeEventListener('scroll', st.onScroll);
 		st.scroller.removeEventListener('touchstart', st.onUser);
 		if (st.onTouchOn) {
@@ -7655,6 +7812,7 @@ class NoteMinimapPlugin extends Plugin {
 		const sb = s.style === 'scrollbar';
 		const left = s.side === 'left';
 		st.pageGeo = null;
+		st.pageVDirty = true;
 
 		st.el.toggleClass('nm-scrollbar', sb);
 		st.el.toggleClass('nm-has-arrows', sb && s.showArrows);
@@ -7687,7 +7845,7 @@ class NoteMinimapPlugin extends Plugin {
 			st.el.style.setProperty('--nm-arrow', s.arrowSize + 'px');
 			st.el.style.setProperty('--nm-flow', Math.round(Math.min(800, Math.max(300, 480000 / Math.max(1, s.holdSpeed)))) + 'ms');
 			st.el.style.setProperty('--nm-arrow-gap', (s.showArrows ? s.arrowSize : 0) + 'px');
-			const color = s.thumbColor || 'var(--text-accent)';
+			const color = s.thumbColor || 'var(--interactive-accent)';
 			const radius = { pill: '999px', rounded: '6px', square: '0px' }[s.shape] || '999px';
 			st.el.style.setProperty('--nm-thumb-color', color);
 			st.el.style.setProperty('--nm-thumb-opacity', String(s.thumbOpacity));
@@ -7695,7 +7853,7 @@ class NoteMinimapPlugin extends Plugin {
 			const glowBase = s.glowColor || s.thumbColor;
 			const glowCss = glowBase
 				? hexToRgba(glowBase, s.glowOpacity)
-				: 'color-mix(in srgb, var(--text-accent) ' + Math.round(s.glowOpacity * 100) + '%, transparent)';
+				: 'color-mix(in srgb, var(--interactive-accent) ' + Math.round(s.glowOpacity * 100) + '%, transparent)';
 			st.el.style.setProperty(
 				'--nm-thumb-shadow',
 				s.glow ? '0 0 ' + s.glowBlur + 'px ' + s.glowSpread + 'px ' + glowCss : 'none'
@@ -8536,7 +8694,7 @@ class NoteMinimapPlugin extends Plugin {
 		e.setProperty('--nm-page-from', (right ? 1 : -1) * 30 + 'px'); // it starts at the bar and grows out of it
 		e.setProperty('--nm-page-origin', right ? 'right center' : 'left center');
 		e.setProperty('--nm-page-idle-op', st.el.style.getPropertyValue('--nm-thumb-opacity') || '0.75');
-		const bg = st.el.style.getPropertyValue('--nm-thumb-color') || 'var(--text-accent)';
+		const bg = st.el.style.getPropertyValue('--nm-thumb-color') || 'var(--interactive-accent)';
 		let fg = 'var(--text-on-accent)';
 		if (/^#[0-9a-f]{6}$/i.test(bg)) {
 			const n = parseInt(bg.slice(1), 16);
@@ -8552,6 +8710,7 @@ class NoteMinimapPlugin extends Plugin {
 		st.pageY0 = null;
 		st.pageYT = null;
 		st.pageCush = 0;
+		st.pageMoveT = 0;
 		this.pageSet(st, info, false);
 		this.pageMove(st, vpTop, vpH, performance.now(), true);
 		void st.pageEl.offsetWidth; // so the pop starts from its resting place
@@ -8646,7 +8805,10 @@ class NoteMinimapPlugin extends Plugin {
 		// Where the strip is and how tall the note's area is were measured when the circle came; if the strip has been resized or has
 		// moved since (the keyboard sliding, the strip following the Find bar), they are read again on every move, so the circle
 		// stays level with the thumb instead of where the strip used to be.
-		if (!st.pageGeo) {
+		// (Only when marked as changed: reading these on every move forced the page to be laid out in the middle of each scroll frame,
+		// which made the thumb and the circle stutter, most in notes that are still being measured as they scroll.)
+		if (st.pageVDirty) {
+			st.pageVDirty = false;
 			st.pageOff = st.el.offsetTop;
 			st.pageHostH = st.host.clientHeight;
 		}
@@ -8662,9 +8824,13 @@ class NoteMinimapPlugin extends Plugin {
 		// frames' worth of ordinary scrolling is not shown at once: the circle stays where it was and eases across the gap in about
 		// a fifth of a second. Ordinary scrolling and a thumb under the finger are never delayed: they move by small steps (or are
 		// the finger itself), so nothing here touches them.
+		// A real stall is told by time: the move after a long gap (the phone was busy) that leaps. Fast scrolling in a short note moves
+		// the thumb far each frame too, but every frame comes on time, so it is never mistaken for one.
 		const prev = st.pageYT;
+		const gap = now - (st.pageMoveT || now);
+		st.pageMoveT = now;
 		st.pageYT = target;
-		if (prev != null && !fresh && !st.dragging && !st.touching && Math.abs(target - prev) > 24 && !this.reducedMotion()) {
+		if (prev != null && !fresh && !st.dragging && !st.touching && gap > 45 && Math.abs(target - prev) > 40 && !this.reducedMotion()) {
 			st.pageCush = (st.pageCush || 0) + (prev - target);
 			this.pageCushRun(st);
 		}
@@ -8743,6 +8909,141 @@ class NoteMinimapPlugin extends Plugin {
 		this.pageTick(st, vpTop, vpH);
 	}
 
+	// ---- Thumb and bubble locked to a finger scroll ---------------------------------------------------------------
+	// A finger (or a fling) scrolls the note on the browser's own compositor thread. The page's script hears about it a
+	// frame or two later, so a thumb and a bubble that are placed from a scroll event always trail the note, and move in
+	// uneven steps when a frame is late: the note moves in one frame, the thumb catches up in the next. In a short note the
+	// thumb travels several times further per scrolled pixel than in a long one, so that is where it shows most.
+	// For exactly that kind of scroll the thumb and the bubble are therefore also given a scroll-linked animation (a
+	// ScrollTimeline on the note's scroller): the browser then moves them, on that same thread and in that same frame, by
+	// the very amount the note moved. Nothing else is replaced: the script keeps placing both exactly as before underneath
+	// (that is what shows the moment the animation is taken away), and the animation is only there while
+	//   - the note is moving on its own (the plugin's glides, a held arrow and a dragged thumb all place the thumb
+	//     themselves, so they are left alone),
+	//   - the scrollbar style is on, and the browser can do it at all (anything unexpected switches it off for good).
+	// Since 9.3.0 it stays while the note is at rest; since 9.3.1 a change of the note's height does not remove it.
+	tlCan() {
+		if (this._tlCan === undefined) {
+			this._tlCan = typeof ScrollTimeline === 'function' && typeof Element.prototype.animate === 'function';
+		}
+		return this._tlCan;
+	}
+
+	// The thumb runs from its place with the note at the top to its place with the note at the bottom, in a straight line:
+	// the same two ends and the same line the script's own maths gives.
+	tlThumbFrames(a, travel) {
+		return [
+			{ offset: 0, transform: 'translate3d(0,' + a + 'px,0)' },
+			{ offset: 1, transform: 'translate3d(0,' + (a + travel) + 'px,0)' },
+		];
+	}
+
+	// The bubble sits level with the thumb's middle and is held inside the note's area, so it is the thumb's line cut off at both
+	// ends. Where the cut-offs begin are the extra points of the animation, so it clamps exactly where pageMove clamps.
+	tlPageFrames(c0, travel, room) {
+		const at = (p) => Math.max(0, Math.min(room, c0 + p * travel));
+		const cuts = [0, 1];
+		for (const edge of [0, room]) {
+			const p = (edge - c0) / travel;
+			if (p > 1e-6 && p < 1 - 1e-6) cuts.push(p);
+		}
+		cuts.sort((x, y) => x - y);
+		return cuts.map((p) => ({ offset: p, transform: 'translate3d(0,' + at(p) + 'px,0)' }));
+	}
+
+	tlDrop(st) {
+		const tl = st.tl;
+		if (!tl) return;
+		st.tl = null;
+		for (const an of [tl.thumb, tl.page]) {
+			if (!an) continue;
+			try {
+				an.cancel();
+			} catch (e) {
+				/* already gone */
+			}
+		}
+	}
+
+	// Called after the thumb has been placed by script, for a note that is not being moved by the plugin. `sh` and `ch` are the
+	// note's scroll height and visible height as updateViewport read them.
+	tlSync(st, sh, ch) {
+		const sc = st.scroller;
+		// A change of the note's height no longer takes the link away. While a long note is scrolled quickly its height is
+		// corrected again and again as sections are drawn, and that is exactly when the script is busiest and falls behind: the
+		// thumb stood still for several frames and then jumped. The browser's own scrollbar follows the same changing height
+		// without stopping, so the link does too.
+		const steady = true;
+		const own = st.running || st.hold || st.lead || st.dragging || st.holdOn || st.repeat || st.repeatTimer || st.pressTimer;
+		const travel = st.trackH - st.vpH;
+		if (st.tlOff || !sc || !steady || own || st.noScroll || sh <= ch + 1 || !(travel > 0) || !this.tlCan()) {
+			this.tlDrop(st);
+			// Held back only for now (the plugin is moving the note, or its height has just changed): look again shortly, so the
+			// link is already in place when the next swipe starts.
+			if (!st.tlOff && sc && !st.noScroll && this.tlCan() && (!steady || own)) this.tlRetry(st);
+			return;
+		}
+		try {
+			let tl = st.tl;
+			if (tl && tl.sc !== sc) {
+				this.tlDrop(st);
+				tl = null;
+			}
+			const a = st.arrow;
+			const key = a + '|' + travel;
+			if (!tl) {
+				const timeline = new ScrollTimeline({ source: sc, axis: 'block' });
+				const thumb = st.vpEl.animate(this.tlThumbFrames(a, travel), { timeline, fill: 'both', easing: 'linear' });
+				tl = st.tl = { sc, timeline, thumb, page: null, key, pKey: '' };
+			} else if (tl.key !== key) {
+				tl.thumb.effect.setKeyframes(this.tlThumbFrames(a, travel));
+				tl.key = key;
+			}
+			// The bubble follows the thumb while it is showing; it joins once it exists and is not still easing out of a jump.
+			if (st.pageEl && st.pageOn && st.pageSize) {
+				const size = st.pageSize;
+				const room = Math.max(0, (st.pageHostH || 0) - size - 4);
+				const c0 = (st.pageOff || 0) + a + st.vpH / 2 - size / 2;
+				const pKey = c0 + '|' + travel + '|' + room;
+				if (!tl.page && !st.pageCush) {
+					tl.page = st.pageEl.animate(this.tlPageFrames(c0, travel, room), { timeline: tl.timeline, fill: 'both', easing: 'linear' });
+					tl.pKey = pKey;
+				} else if (tl.page && tl.pKey !== pKey) {
+					tl.page.effect.setKeyframes(this.tlPageFrames(c0, travel, room));
+					tl.pKey = pKey;
+				}
+			} else if (tl.page) {
+				try {
+					tl.page.cancel();
+				} catch (e) {
+					/* already gone */
+				}
+				tl.page = null;
+			}
+		} catch (err) {
+			st.tlOff = true; // this browser cannot do it: the script placement alone carries on, as before
+			this.tlDrop(st);
+			return;
+		}
+	}
+
+	// The link stays in place while the note is at rest, so the first frame of the next swipe is already driven by the
+	// browser (before, it was set up after the first scroll event, which left the first frames to the script). It is only
+	// taken away when the plugin moves the note itself or the note's height has changed for real, and put back by this check.
+	tlRetry(st) {
+		if (st.tlRetryT || st.dead) return;
+		st.tlRetryT = window.setTimeout(() => {
+			st.tlRetryT = 0;
+			if (st.dead || st.tl) return;
+			const own = st.running || st.hold || st.lead || st.dragging || st.holdOn || st.repeat || st.repeatTimer || st.pressTimer;
+			if (own) {
+				this.tlRetry(st);
+				return;
+			}
+			this.updateViewport(st);
+		}, 300);
+	}
+
 	wakeMap(st) {
 		if (!st.awake) {
 			st.awake = true;
@@ -8817,13 +9118,44 @@ class NoteMinimapPlugin extends Plugin {
 		}
 	}
 
+	// ----- keeping the strip level with the keyboard --------------------------------------------------------------
+	// The keyboard moved: whatever else changes, the strip's bottom end glides from where it was to where it goes, over about the
+	// time the keyboard takes, so the bottom arrow rides up (or down) with the keyboard's edge instead of appearing above it.
+	// `delta`: how much shorter the note became (positive when the keyboard opened, negative when it closed). The strip is kept at
+	// its old size by adding that back (--nm-kb) and the extra is walked to 0; a second change while it runs carries on from
+	// where it is. Scrollbar style only (the minimap would redraw its whole picture every frame).
+	kbGlide(st, delta) {
+		if (!st.el.classList.contains('nm-scrollbar') || this.reducedMotion()) return;
+		const from = (st.kbHold || 0) + delta;
+		if (st.kbRaf) cancelAnimationFrame(st.kbRaf);
+		const fn = this.kbEase || (this.kbEase = cubicBezier(0.2, 0.8, 0.2, 1));
+		const t0 = performance.now();
+		const ms = 280;
+		st.pageGeo = null; // the page circle reads the strip's place afresh while it moves
+		const step = () => {
+			st.kbRaf = 0;
+			if (st.dead) return;
+			st.pageVDirty = true;
+			const u = Math.min(1, (performance.now() - t0) / ms);
+			st.kbHold = u >= 1 ? 0 : from * (1 - fn(u));
+			if (st.kbHold) st.el.style.setProperty('--nm-kb', st.kbHold + 'px');
+			else st.el.style.removeProperty('--nm-kb');
+			st.mx = null;
+			st.rect = null;
+			st.cvDirty = true;
+			this.updateViewport(st);
+			if (u < 1) st.kbRaf = requestAnimationFrame(step);
+		};
+		step();
+	}
+
 	// ----- clearing Obsidian's Find bar --------------------------------------------------------------------------
 	// Find (Menu > Find..., or the search button when Search button opens Find is on) opens a bar at the top of the note, in
 	// the same area the strip floats over, and pushes the text down. The strip is placed from the top of that area, so
 	// it ended up on top of the Find bar, with its arrow beside the close button. While Find is open the strip (arrows, thumb
 	// and page bubble with it) now starts just below the bar and is that much shorter; when Find closes it goes back.
 	// The bar is measured, not assumed, so it follows the bar's real height (the Replace row makes it taller) and works the
-	// same on any phone, tablet or desktop. Returns true when the offset changed.
+	// same on any phone, tablet or desktop.
 	// Puts the strip's offset below the Find bar in place. When the Find bar is sliding with the top bar the offset is walked from
 	// where it was to where it goes, frame by frame, along the bar's own curve: the strip's top edge follows the Find bar and its
 	// bottom end stays where it is, so nothing in the strip jumps (sliding the whole strip instead threw its bottom arrow down or up
@@ -8842,6 +9174,7 @@ class NoteMinimapPlugin extends Plugin {
 		if (!flip || !flip.fn || from === to || this.reducedMotion()) {
 			this.applyFind(st, to);
 			st.pageGeo = null;
+			st.pageVDirty = true;
 			return;
 		}
 		const t0 = performance.now();
@@ -8849,6 +9182,7 @@ class NoteMinimapPlugin extends Plugin {
 		const step = () => {
 			st.findRaf2 = 0;
 			if (st.dead) return;
+			st.pageVDirty = true;
 			const u = Math.min(1, (performance.now() - t0) / flip.ms);
 			this.applyFind(st, u >= 1 ? to : from + (to - from) * flip.fn(u));
 			st.mx = null;
@@ -8871,6 +9205,7 @@ class NoteMinimapPlugin extends Plugin {
 		});
 	}
 
+	// Measures the Find bar and puts the strip below it. Returns true when the offset changed.
 	syncFind(st) {
 		if (!st || st.dead || !st.el) return false;
 		const now = performance.now();
@@ -9041,8 +9376,15 @@ class NoteMinimapPlugin extends Plugin {
 			}
 			// Move the thumb with a GPU transform; it stays perfectly in step with the note.
 			this.placeThumb(st, vpTop, vpH);
+			// A note that the browser itself is scrolling (finger, fling, wheel) gets the thumb and bubble tied to it on the
+			// compositor; one that the plugin moves (a glide, a dragged thumb) is placed by the script alone.
+			if (live) {
+				this.tlDrop(st);
+				this.tlRetry(st);
+			} else this.tlSync(st, sh, ch);
 			return;
 		}
+		this.tlDrop(st); // the minimap's band is not a straight line of the scroll position: script placement only
 
 		// The thumb covers the rows whose lines are on screen: the note's top and bottom edge of the screen are turned
 		// into rows through the lines' real places, so it is as accurate as the editor's own layout.
@@ -9599,6 +9941,8 @@ class MinimapSettingTab extends PluginSettingTab {
 		this._sr = { bar, field, input, count, clear, empty, emptyTitle, emptyHint, art, defIcon, defHint };
 		this.paintSearchBg();
 		requestAnimationFrame(() => this.paintSearchBg());
+		window.setTimeout(() => this.paintSearchBg(), 450);
+		window.setTimeout(() => this.paintSearchBg(), 1200);
 		this.watchSearch();
 
 		input.addEventListener('input', () => {
@@ -9635,22 +9979,70 @@ class MinimapSettingTab extends PluginSettingTab {
 		}
 	}
 
-	// The bar is solid so rows scroll under it, so it must be exactly the colour of what is behind it. Themes colour the
-	// settings page differently, so the colour is read from the nearest element that has one.
+	// The panel behind the pinned bar is solid so rows scroll under it, so it must be exactly the colour of what is seen behind
+	// it. Reading the nearest element that has a colour is not enough: themes and the settings window often use a see-through
+	// colour (a glass look, a tinted layer), which then showed as a lighter rectangle. So every layer from the settings page up to
+	// the window is read, with its transparency, and laid over each other the way they are drawn (including the dimmed backdrop
+	// behind the window). The result is the colour the eye sees, and it is read again when the search is typed in and shortly
+	// after the window opened (its colours can still be moving then).
 	paintSearchBg() {
 		const sr = this._sr;
 		if (!sr || !sr.bar.isConnected) return;
-		let el = this.containerEl;
-		let bg = '';
-		while (el && el.nodeType === 1) {
-			const c = getComputedStyle(el).backgroundColor;
-			if (c && c !== 'transparent' && !/,\s*0\)$/.test(c)) {
-				bg = c;
-				break;
+		const parse = (str) => {
+			if (!str) return null;
+			let m = str.match(/rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)(?:[\s,/]+([\d.]+)(%?))?\s*\)/);
+			if (m) return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : m[5] ? +m[4] / 100 : +m[4] };
+			m = str.match(/color\(\s*srgb\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)(?:\s*\/\s*([\d.]+)(%?))?\s*\)/);
+			if (m) return { r: +m[1] * 255, g: +m[2] * 255, b: +m[3] * 255, a: m[4] === undefined ? 1 : m[5] ? +m[4] / 100 : +m[4] };
+			return null;
+		};
+		const layers = []; // from the top (nearest) down
+		let opaque = false;
+		const take = (el) => {
+			const c = parse(getComputedStyle(el).backgroundColor);
+			if (c && c.a > 0) {
+				layers.push(c);
+				if (c.a >= 0.999) opaque = true;
 			}
-			el = el.parentElement;
+		};
+		for (let el = this.containerEl; el && el.nodeType === 1 && !opaque; el = el.parentElement) {
+			take(el);
+			if (opaque) break;
+			if (el.classList.contains('modal-container')) {
+				const dim = el.querySelector(':scope > .modal-bg');
+				if (dim) take(dim); // the dimmed backdrop lies under the window and over the container
+			}
 		}
-		if (bg) sr.bar.style.setProperty('--nm-sr-bg', bg);
+		let r0 = 0;
+		let g0 = 0;
+		let b0 = 0;
+		if (!opaque) {
+			// Nothing opaque on the way up: the base is the app's own page colour.
+			const base = parse(getComputedStyle(document.body).backgroundColor);
+			if (base && base.a > 0.999) {
+				r0 = base.r;
+				g0 = base.g;
+				b0 = base.b;
+			} else if (!document.body.classList.contains('theme-dark')) {
+				r0 = g0 = b0 = 255;
+			}
+		}
+		let r1 = r0;
+		let g1 = g0;
+		let b1 = b0;
+		for (let k = layers.length - 1; k >= 0; k--) {
+			const c = layers[k];
+			if (c.a >= 0.999) {
+				r1 = c.r;
+				g1 = c.g;
+				b1 = c.b;
+			} else {
+				r1 = c.r * c.a + r1 * (1 - c.a);
+				g1 = c.g * c.a + g1 * (1 - c.a);
+				b1 = c.b * c.a + b1 * (1 - c.a);
+			}
+		}
+		sr.bar.style.setProperty('--nm-sr-bg', 'rgb(' + Math.round(r1) + ', ' + Math.round(g1) + ', ' + Math.round(b1) + ')');
 	}
 
 	// The line the page is clipped at depends on the size of the screen (a turned phone, a folded or unfolded foldable, a
@@ -9728,6 +10120,28 @@ class MinimapSettingTab extends PluginSettingTab {
 		return String(t || '').toLowerCase().replace(/colour/g, 'color');
 	}
 
+	// The space under the bar changes by `shift` px at once when the bar pins or unpins, which moves everything below it. Each
+	// of those elements is slid from where it was to where it is now. Only transform is animated (the compositor does it, the
+	// page is not laid out again on every frame, which is what made it flicker), with 'add' so it combines with the rise-in
+	// the rows already have instead of replacing it.
+	glideBelowBar(bar, shift) {
+		const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		if (reduced || !bar || !bar.animate) return;
+		for (let el = bar.nextElementSibling; el; el = el.nextElementSibling) {
+			// Only what is on screen: a row that is hidden has nothing to slide.
+			if (!el.animate || !el.getClientRects().length) continue;
+			try {
+				el.animate([{ transform: 'translateY(' + shift + 'px)' }, { transform: 'translateY(0)' }], {
+					duration: 460,
+					easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+					composite: 'add',
+				});
+			} catch (err) {
+				/* an older web view without this option: the list simply does not glide */
+			}
+		}
+	}
+
 	runSearch(raw, instant) {
 		const root = this.containerEl;
 		const sr = this._sr;
@@ -9747,7 +10161,10 @@ class MinimapSettingTab extends PluginSettingTab {
 		const tokens = typed ? this.srNorm(typed).split(/\s+/).filter(Boolean) : [];
 		const searching = tokens.length > 0;
 		root.toggleClass('nm-searching', searching);
+		this.paintSearchBg(); // read the colours again now, so the panel matches what is behind it at this moment
+		const wasPinned = sr.bar.classList.contains('has-value');
 		sr.bar.toggleClass('has-value', String(raw || '').length > 0);
+		if (!instant && wasPinned !== sr.bar.classList.contains('has-value')) this.glideBelowBar(sr.bar, wasPinned ? 28 : -28);
 		this.pinSearch(String(raw || '').length > 0);
 
 		const items = Array.from(root.querySelectorAll('.setting-item'));
@@ -10273,15 +10690,6 @@ class MinimapSettingTab extends PluginSettingTab {
 					await p.saveSettings();
 				})
 			);
-		new Setting(containerEl)
-			.setName('Find bar look')
-			.setDesc('Gives the Find bar the look and motion of the search bars: it glides in, glows with an accent ring when you type, fades its count in, turns red when nothing matches, and the matches in the note are marked in the accent colour. The X inside the bar clears what you typed, or closes Find when the box is empty.')
-			.addToggle((t) =>
-				t.setValue(p.settings.findStyle !== false).onChange(async (v) => {
-					p.settings.findStyle = v;
-					await p.saveSettings();
-				})
-			);
 
 		styleFolds.sb = fold(p.settings.style === 'scrollbar');
 		host = styleFolds.sb.inner;
@@ -10312,7 +10720,7 @@ class MinimapSettingTab extends PluginSettingTab {
 				name: 'Colour',
 				desc: 'Auto follows your theme.',
 				key: 'thumbColor',
-				fallback: '#d19a66',
+				fallback: themeAccentHex(),
 			});
 
 			slider('Opacity', 'How solid the bar looks.', 'thumbOpacity', 0.2, 1, 0.05);
@@ -10359,7 +10767,7 @@ class MinimapSettingTab extends PluginSettingTab {
 				name: 'Glow colour',
 				desc: 'Auto matches the bar.',
 				key: 'glowColor',
-				fallback: '#d19a66',
+				fallback: themeAccentHex(),
 			});
 			slider('Glow size', 'How far the glow spreads.', 'glowBlur', 0, 40, 1, undefined, glowFold.inner);
 			slider('Glow strength', 'How thick the glow is.', 'glowSpread', 0, 10, 1, undefined, glowFold.inner);
