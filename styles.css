@@ -2548,6 +2548,13 @@ body.is-mobile .nm-att-row {
 	}
 }
 
+/* A "0 / 0" that is only what the box said before Obsidian has searched is not shown: the count stays out until it is real, then
+   fades in as it does each time (taking the animation away and giving it back starts it again). */
+.document-search-container.nm-find-sr.nm-find-hold .nm-find-count {
+	visibility: hidden;
+	animation: none;
+}
+
 /* Nothing matches: the ring, the glow and the count turn to the error colour (the field also gives a small nudge). */
 .document-search-container.nm-find-sr.nm-find-none .nm-find-field:focus-within {
 	--search-icon-color: var(--text-error);
@@ -2742,6 +2749,44 @@ body.nm-find-bars-up.is-mobile .document-search-container {
 	}
 }
 
+/* The matches inside tables and code blocks that scroll sideways are marked by the browser itself (see paintNative in the script),
+   so they move with the text. The same colours as the boxes; a browser mark has no rounded corners, ring or pop, so the current
+   match is told apart by a stronger fill and a thicker line. */
+@supports selector(::highlight(x)) {
+	/* (The browser's mark is the fallback for a match whose box inside the block did not end up on its text. Its line is told not to
+	   skip the letters that go below it, which broke the line under g, p, y.) */
+	::highlight(nm-find-tbl),
+	::highlight(nm-find-tbl-active) {
+		text-decoration-skip-ink: none;
+	}
+
+	::highlight(nm-find-tbl) {
+		background-color: rgba(255, 196, 0, 0.35);
+		text-decoration: underline;
+		text-decoration-color: rgba(255, 196, 0, 0.9);
+		text-decoration-thickness: 2px;
+	}
+
+	::highlight(nm-find-tbl-active) {
+		background-color: rgba(255, 196, 0, 0.6);
+		text-decoration: underline;
+		text-decoration-color: rgb(255, 196, 0);
+		text-decoration-thickness: 3px;
+	}
+
+	@supports (color: color-mix(in srgb, red 50%, transparent)) {
+		::highlight(nm-find-tbl) {
+			background-color: color-mix(in srgb, var(--interactive-accent) 30%, transparent);
+			text-decoration-color: var(--interactive-accent);
+		}
+
+		::highlight(nm-find-tbl-active) {
+			background-color: color-mix(in srgb, var(--interactive-accent) 60%, transparent);
+			text-decoration-color: var(--interactive-accent);
+		}
+	}
+}
+
 @media (prefers-reduced-motion: reduce) {
 	.document-search-container.nm-find-sr .nm-find-field,
 	.document-search-container.nm-find-sr .nm-find-field input,
@@ -2768,4 +2813,10 @@ body.nm-find-bars-up.is-mobile .document-search-container {
 body.styled-scrollbars,
 body.is-android {
 	--scrollbar-radius: 999px;
+}
+
+/* While a note is still being drawn after a change of note, its matches are not counted yet: the arrows would move through the matches of
+   the note that is gone. They wait (the count is held back by nm-find-hold at the same time). */
+.document-search-container.nm-find-loading .document-search-buttons {
+	pointer-events: none;
 }

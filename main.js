@@ -28,7 +28,7 @@ const UPDATE_EVERY_MS = 24 * 60 * 60 * 1000; // the automatic check runs at most
 // The version of this code. It travels inside main.js, so it is always the version that is actually running (Obsidian
 // only reads manifest.json at start-up, and reading it from disk ourselves caused a hitch). Keep it equal to the
 // version in manifest.json; the release workflow refuses to publish if they differ.
-const PLUGIN_VERSION = '9.5.0';
+const PLUGIN_VERSION = '9.6.3';
 
 // 1 if version a is newer than b, -1 if older, 0 if the same ("1.2.3" style, a leading "v" is ignored).
 function cmpVer(a, b) {
@@ -91,7 +91,6 @@ const DEFAULTS = {
 	width: 12, // % of the note width
 	top: 0, // % of the free space (between the header and the bottom bar) left empty above the minimap
 	height: 100, // % of that free space
-	hideOnMobile: false,
 	fastRender: true, // faster minimap: painted on one canvas, and rebuilt almost at once after an edit (the wait grows with what a rebuild costs, so heavy notes stay light)
 	dragSlop: 6, // px: while a finger or pointer is held on the strip, movement smaller than this is ignored (0 = off)
 	exclusions: [],
@@ -1518,6 +1517,39 @@ function prefersReducedMotion() {
 	return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 }
 
+// One entrance for everything a search brings back or shows, the same in every search (settings, bookmarks, attachments):
+// rows rise a little and settle, one after another, with a long soft landing (a quint ease-out). A single motion, never a loop.
+const SR_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+
+function srRise(els) {
+	if (prefersReducedMotion()) return;
+	let i = 0;
+	for (const el of els) {
+		if (!el || !el.animate) continue;
+		el.animate([{ opacity: 0, transform: 'translateY(14px) scale(0.985)' }, { opacity: 1, transform: 'translateY(0) scale(1)' }], {
+			duration: 420,
+			delay: Math.min(i++, 10) * 28,
+			easing: SR_EASE,
+			fill: 'backwards',
+		});
+	}
+}
+
+// The "nothing matches" message and the answer to a typed command come in the same way, as one piece.
+function srEmptyIn(el) {
+	if (prefersReducedMotion() || !el || !el.animate) return;
+	el.animate([{ opacity: 0, transform: 'translateY(14px) scale(0.97)' }, { opacity: 1, transform: 'translateY(0) scale(1)' }], { duration: 420, easing: SR_EASE, fill: 'backwards' });
+}
+
+// Tapping the clear button (or Esc) gives the bar a small press that settles back, so the tap is felt before the list moves.
+// It animates the separate `scale` property, not `transform`: the bar already has a transform of its own while it has focus (a
+// small lift and growth), and an animation of `transform` replaces it for as long as it runs and then lets go, which showed as
+// the bar dropping a few pixels and snapping back when the press ended. `scale` stacks on top of the transform instead.
+function srPulse(field) {
+	if (prefersReducedMotion() || !field || !field.animate) return;
+	field.animate([{ scale: '1' }, { scale: '0.985', offset: 0.28 }, { scale: '1' }], { duration: 360, easing: SR_EASE });
+}
+
 class BookmarksModal extends Modal {
 	constructor(app, bm) {
 		super(app);
@@ -1618,6 +1650,7 @@ class BookmarksModal extends Modal {
 		};
 		input.addEventListener('input', apply);
 		clear.addEventListener('click', () => {
+			srPulse(field);
 			input.value = '';
 			apply();
 			input.focus();
@@ -1626,6 +1659,7 @@ class BookmarksModal extends Modal {
 			if (e.key === 'Escape' && input.value) {
 				e.preventDefault();
 				e.stopPropagation(); // clears the filter first, instead of closing the list
+				srPulse(field);
 				input.value = '';
 				apply();
 			} else if (e.key === 'Enter') {
@@ -1678,9 +1712,7 @@ class BookmarksModal extends Modal {
 			setIcon(art, gi ? 'search-x' : 'search');
 			empty.createDiv({ cls: 'nm-sr-empty-title', text: 'No bookmarks match \u201c' + this.filter.trim() + '\u201d' });
 			empty.createDiv({ cls: 'nm-sr-empty-hint', text: 'Try a shorter or different word.' });
-			if (animate && !prefersReducedMotion() && empty.animate) {
-				empty.animate([{ opacity: 0, transform: 'translateY(10px) scale(0.98)' }, { opacity: 1, transform: 'translateY(0) scale(1)' }], { duration: 300, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'backwards' });
-			}
+			if (animate) srEmptyIn(empty);
 			return;
 		}
 		if (mine.length) {
@@ -1692,18 +1724,7 @@ class BookmarksModal extends Modal {
 			for (const b of other) this.row(listEl, b, true);
 		}
 		// Rows rise into place one after another after a change (a short, single motion, never a loop).
-		if (animate && !prefersReducedMotion()) {
-			let i = 0;
-			for (const el of Array.from(listEl.children)) {
-				if (!el.animate) continue;
-				el.animate([{ opacity: 0, transform: 'translateY(10px)' }, { opacity: 1, transform: 'translateY(0)' }], {
-					duration: 260,
-					delay: Math.min(i++, 8) * 30,
-					easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)',
-					fill: 'backwards',
-				});
-			}
-		}
+		if (animate) srRise(Array.from(listEl.children));
 	}
 
 	row(parent, b, showNote) {
@@ -1876,6 +1897,7 @@ class FindStyle {
 		this.barsUp = null; // the top bar is away (the Find bar has moved up into its place)
 		this.barsObs = null;
 		this.hooked = new Map(); // a note's renderer -> what is watching its match boxes (see hook)
+		this.nat = new Map(); // a note's renderer -> the matches the browser paints itself (tables, code blocks), see paintNative
 	}
 
 	// ----- keeping Obsidian's match boxes on their words ------------------------------------------------------------------
@@ -1946,10 +1968,179 @@ class FindStyle {
 			for (let i = 0; i < a.length; i++) {
 				const x = a[i];
 				const y = b[i];
-				for (const p of ['left', 'top', 'width', 'height']) if (x.style[p] !== y.style[p]) x.style[p] = y.style[p];
+				for (const p of ['left', 'top', 'width', 'height', 'clipPath', 'visibility']) if (x.style[p] !== y.style[p]) x.style[p] = y.style[p];
+				if (x.classList.contains('is-active') !== y.classList.contains('is-active')) x.classList.toggle('is-active');
+				x.nmNative = y.nmNative; // whether the browser paints this match itself (its box is then hidden)
+			}
+			fresh.remove();
+		};
+		// The quick way, for a table (or code block) that is moved sideways: only the one section it is in is measured again, and
+		// only its boxes are moved, in the layer that is already there. Before, every box of every section on screen was built
+		// again for every scroll event of the table, which is what made the boxes fall behind a quick finger. Obsidian still does
+		// the measuring (the same call, for that one section); a few boxes get new numbers and nothing else is touched.
+		// The quickest way: a table that is moved by dx, dy moves its text by exactly that, so the boxes of its matches are moved by
+		// the same amount, as numbers, with nothing measured and nothing built. (The saved places of the matches are moved too, so a
+		// later draw starts from the right ones.) Returns false when it cannot be sure which boxes are the table's.
+		// While the table is moving the boxes are put a little ahead of where the text is according to the script: the browser
+		// moves the text by its own clock, one frame or two ahead of what a script can know, so a box put exactly where the script
+		// last saw the text is behind it. How far ahead is how fast the table is going times about a frame and a half; it is 0 when
+		// the table is still, and the boxes settle onto the exact places a moment after the last move.
+		const LEAD_MS = 26;
+		const motion = new WeakMap(); // a table -> how it has been moving
+		const timers = new Set();
+		const place = (sec, tgt, dx, dy, lx, ly) => {
+			if (tgt.nmL === undefined || !last || !rd.sizerEl) return false;
+			const idx = rd.sections.indexOf(sec);
+			if (idx < last[0] || idx > last[1]) return false;
+			const layers = boxLayers();
+			if (layers.length !== 1) return false;
+			const r = rd.sizerEl.offsetParent;
+			if (!r) return false;
+			const o = r.getBoundingClientRect();
+			const a = r.instanceOf && r.instanceOf(HTMLElement) ? r.offsetWidth / Math.round(o.width) || 1 : 1;
+			const kids = layers[0].children;
+			let start = 0;
+			for (let l = last[0]; l < idx; l++) {
+				const q = rd.sections[l];
+				if (!q || !q.shown || !q.highlightRanges) continue;
+				for (const v of q.highlightRanges) start += (v.rects || []).length;
+			}
+			// What the table covered before this move, and what its inner tables (if any) cover: those boxes are theirs.
+			const area = (el, l0, t0) => {
+				const b = el.getBoundingClientRect();
+				const ox = b.left + el.clientLeft;
+				const oy = b.top + el.clientTop;
+				return { c0: ox - l0, c1: ox - l0 + el.scrollWidth, r0: oy - t0, r1: oy - t0 + el.scrollHeight };
+			};
+			const mine = area(tgt, tgt.nmL, tgt.nmT);
+			const inner = (sec.nmCands || []).filter((el) => el !== tgt && el.isConnected && tgt.contains(el)).map((el) => area(el, el.scrollLeft, el.scrollTop));
+			let k = start;
+			let moved = 0;
+			for (const v of sec.highlightRanges) {
+				for (const rc of v.rects || []) {
+					const box = kids[k++];
+					if (!box) return false;
+					if (box.nmNative) continue; // painted by the browser
+					// where this box was (by the saved place, as of before this move)
+					const cx = rc.x / a + o.x - r.scrollLeft + rc.width / a / 2;
+					const cy = rc.y / a + o.y - r.scrollTop + rc.height / a / 2;
+					if (cx < mine.c0 || cx > mine.c1 || cy < mine.r0 || cy > mine.r1) continue;
+					if (inner.some((q) => cx >= q.c0 && cx <= q.c1 && cy >= q.r0 && cy <= q.r1)) continue;
+					rc.x -= dx * a;
+					rc.y -= dy * a;
+					box.style.left = rc.x - lx * a + 'px';
+					box.style.top = rc.y - ly * a + 'px';
+					moved++;
+				}
+			}
+			tgt.nmL = tgt.scrollLeft;
+			tgt.nmT = tgt.scrollTop;
+			if (moved) self.trimBoxes(rd, layers[0], idx, idx, false, start, lx, ly);
+			return true;
+		};
+		const shift = (sec, tgt) => {
+			if (tgt.nmL === undefined) return false;
+			const dx = tgt.scrollLeft - tgt.nmL;
+			const dy = tgt.scrollTop - tgt.nmT;
+			const now = performance.now();
+			const mo = motion.get(tgt) || { t: now - 16, vx: 0, vy: 0, lx: 0, ly: 0, timer: 0 };
+			motion.set(tgt, mo);
+			const dt = Math.max(8, Math.min(50, now - mo.t));
+			mo.t = now;
+			mo.vx = mo.vx * 0.4 + (dx / dt) * 0.6; // px per ms, smoothed
+			mo.vy = mo.vy * 0.4 + (dy / dt) * 0.6;
+			const lx = Math.max(-90, Math.min(90, mo.vx * LEAD_MS));
+			const ly = Math.max(-90, Math.min(90, mo.vy * LEAD_MS));
+			if (!dx && !dy && !mo.lx && !mo.ly) return true;
+			if (!place(sec, tgt, dx, dy, lx, ly)) return false;
+			mo.lx = lx;
+			mo.ly = ly;
+			// A moment after the last move the boxes settle onto the exact places.
+			window.clearTimeout(mo.timer);
+			timers.delete(mo.timer);
+			mo.timer = window.setTimeout(() => {
+				timers.delete(mo.timer);
+				mo.vx = 0;
+				mo.vy = 0;
+				try {
+					if (tgt.isConnected && (mo.lx || mo.ly)) {
+						place(sec, tgt, tgt.scrollLeft - tgt.nmL, tgt.scrollTop - tgt.nmT, 0, 0);
+						mo.lx = 0;
+						mo.ly = 0;
+					}
+				} catch (err) {
+					/* the page changed meanwhile */
+				}
+			}, 70);
+			timers.add(mo.timer);
+			return true;
+		};
+		const quick = (sec, tgt) => {
+			if (!last || !rd.sizerEl) return false;
+			// A table that was not known when the section was drawn (its columns had not found their width yet) is looked for now,
+			// so it is cut off at its edges and, from its next move on, moved by the quickest way.
+			const learned = !!tgt && !(sec.nmCands || []).includes(tgt);
+			if (learned) {
+				self.scrollBlocks(sec, true);
+				// drawn in full once, so that a table found only now is painted by the browser from then on
+				window.setTimeout(() => {
+					if (busy || !rd.sizerEl) return;
+					busy = true;
+					try {
+						sec.nmDirty = true;
+						refresh();
+					} catch (err) {
+						/* leave them to Obsidian */
+					}
+					busy = false;
+				}, 40);
+			}
+			const idx = rd.sections.indexOf(sec);
+			if (idx < last[0] || idx > last[1]) return false;
+			const layers = boxLayers();
+			if (layers.length !== 1) return false;
+			const keep = layers[0];
+			let start = 0; // where the boxes of this section begin in the layer
+			for (let l = last[0]; l < idx; l++) {
+				const q = rd.sections[l];
+				if (!q || !q.shown || !q.highlightRanges) continue;
+				for (const v of q.highlightRanges) start += (v.rects || []).length;
+			}
+			let oldCount = 0;
+			for (const v of sec.highlightRanges) oldCount += (v.rects || []).length;
+			for (const v of sec.highlightRanges) v.rects = null; // measured again below, by Obsidian's own code
+			sec.nmTop = sec.el.offsetTop;
+			orig.call(rd, idx, idx);
+			const all = boxLayers();
+			const fresh = all[all.length - 1];
+			if (all.length < 2 || fresh === keep) return false;
+			self.trimBoxes(rd, fresh, idx, idx, false);
+			const a = keep.children;
+			const b = fresh.children;
+			if (b.length !== oldCount || start + b.length > a.length) {
+				fresh.remove();
+				return false; // not the same set of boxes: the full way draws them again
+			}
+			for (let i = 0; i < b.length; i++) {
+				const x = a[start + i];
+				const y = b[i];
+				if (x.nmNative) continue; // painted by the browser: its box stays hidden
+				for (const p of ['left', 'top', 'width', 'height', 'clipPath', 'visibility']) if (x.style[p] !== y.style[p]) x.style[p] = y.style[p];
 				if (x.classList.contains('is-active') !== y.classList.contains('is-active')) x.classList.toggle('is-active');
 			}
 			fresh.remove();
+			for (const el of sec.nmCands || []) {
+				el.nmL = el.scrollLeft; // where the blocks are now, for the quickest way
+				el.nmT = el.scrollTop;
+				const mo = motion.get(el);
+				if (mo) {
+					mo.lx = 0;
+					mo.ly = 0;
+					mo.vx = 0;
+					mo.vy = 0;
+				}
+			}
+			return true;
 		};
 		const ro = new ResizeObserver((entries) => {
 			let changed = false;
@@ -1988,10 +2179,12 @@ class FindStyle {
 		const wrapped = function (e, t) {
 			last = [e, t];
 			try {
-				self.freshen(rd, watched, ro, e, t);
+				if (rd.sizerEl) rd.sizerEl.querySelectorAll('.nm-hl-blk').forEach((x) => x.remove()); // the boxes kept inside tables
+				self.freshen(rd, watched, ro, e, t, true);
 			} catch (err) {
 				/* draw them as Obsidian would */
 			}
+			const layersBefore = boxLayers().length;
 			const out = orig.call(this, e, t);
 			try {
 				// Obsidian builds every box new on every draw, so the current match's pop would play on every draw. It is kept for
@@ -2004,19 +2197,112 @@ class FindStyle {
 					if (active) break;
 				}
 				const layers = boxLayers();
-				const layer = layers[layers.length - 1];
-				if (layer) layer.classList.toggle('nm-find-still', !!active && active === lastActive);
+				const layer = layers.length > layersBefore ? layers[layers.length - 1] : null;
+				const still = !!active && active === lastActive;
+				if (layer) layer.classList.toggle('nm-find-still', still);
 				lastActive = active;
+				if (layer) self.trimBoxes(rd, layer, e, t, true);
+				self.paintNative(rd, layer, e, t, still);
 			} catch (err) {
 				/* leave the boxes as Obsidian drew them */
 			}
 			return out;
 		};
 		rd.renderHighlights = wrapped;
-		this.hooked.set(rd, { ro, watched, wrapped });
+		// A table (or a code block) that is moved sideways moves its text inside its section, and the section itself does not change
+		// size or place, so nothing told the boxes. The scroll event of such a block does not bubble, but it can be caught on the
+		// way down. The boxes of that one section are moved by the quick way above, in the same frame as the event.
+		const onInnerScroll = (ev) => {
+			const tgt = ev.target;
+			if (!tgt || tgt.nodeType !== 1 || busy || !rd.sizerEl) return;
+			let secEl = tgt;
+			while (secEl && secEl.parentElement !== rd.sizerEl) secEl = secEl.parentElement;
+			const sec = secEl ? watched.get(secEl) : null;
+			if (!sec || !sec.highlightRanges || !sec.highlightRanges.length) return;
+			if (sec.nmNativeBlocks && sec.nmNativeBlocks.has(tgt) && !sec.nmNativeMiss) return; // the browser moves its marks itself
+			busy = true;
+			try {
+				if (!shift(sec, tgt) && !quick(sec, tgt)) {
+					sec.nmDirty = true;
+					refresh();
+				}
+			} catch (err) {
+				/* leave them to Obsidian */
+			}
+			busy = false;
+		};
+		if (rd.sizerEl) rd.sizerEl.addEventListener('scroll', onInnerScroll, true);
+		this.hooked.set(rd, { ro, watched, wrapped, onInnerScroll, timers });
 	}
 
-	freshen(rd, watched, ro, from, to) {
+	// Obsidian puts a box over every match wherever the text is, also where the text has been scrolled out of the table or code
+	// block it is in. Here each box is cut to the visible part of that block (and hidden when none of it is visible). The boxes
+	// are matched to the matches in the order Obsidian makes them: section by section, match by match, piece by piece.
+	// `again` is true after a full draw: the blocks of those sections are looked for again.
+	trimBoxes(rd, layer, from, to, again, startAt, lx, ly) {
+		const r = rd.sizerEl && rd.sizerEl.offsetParent;
+		if (!r || !layer) return;
+		const o = r.getBoundingClientRect();
+		const a = r.instanceOf && r.instanceOf(HTMLElement) ? r.offsetWidth / Math.round(o.width) || 1 : 1;
+		const kids = layer.children;
+		let k = startAt || 0;
+		for (let l = from; l <= to; l++) {
+			if (l < 0 || l >= rd.sections.length) continue;
+			const sec = rd.sections[l];
+			if (!sec || !sec.shown) continue;
+			const hr = sec.highlightRanges;
+			if (!hr || !hr.length) continue;
+			const blocks = this.scrollBlocks(sec, again);
+			for (const v of hr) {
+				for (const rc of v.rects || []) {
+					const box = kids[k++];
+					if (!box || box.nmNative) continue; // (a box that the browser paints for is left hidden)
+					if (box.style.clipPath) box.style.clipPath = ''; // boxes that are moved in place may still be cut from before
+					if (box.style.visibility) box.style.visibility = '';
+					if (!blocks.length) continue;
+					const left = rc.x / a + o.x - r.scrollLeft - (lx || 0);
+					const top = rc.y / a + o.y - r.scrollTop - (ly || 0);
+					const w = rc.width / a;
+					const cy = top + rc.height / a / 2;
+					let blk = null;
+					for (const q of blocks) if (cy >= q.b.top - 1 && cy <= q.b.bottom + 1) blk = q; // the innermost one wins
+					if (!blk) continue;
+					const cut0 = Math.max(0, blk.b.left - left);
+					const cut1 = Math.max(0, left + w - blk.b.right);
+					if (cut0 >= w || cut1 >= w) box.style.visibility = 'hidden';
+					else if (cut0 > 0 || cut1 > 0) box.style.clipPath = 'inset(0 ' + cut1 * a + 'px 0 ' + cut0 * a + 'px)';
+				}
+			}
+		}
+	}
+
+	// The parts of a section that scroll sideways: the section's own element and the elements inside it whose content is wider than
+	// they are and that scroll that way. Which elements those are is kept per section (it only changes when the section is drawn
+	// again); where they are is read each time.
+	scrollBlocks(sec, again) {
+		if (again || !sec.nmCands) {
+			const cands = [];
+			for (const el of [sec.el, ...sec.el.querySelectorAll('*')]) {
+				if (el.clientWidth <= 0 || !(el.scrollWidth > el.clientWidth + 1)) continue;
+				const ox = getComputedStyle(el).overflowX;
+				if (ox === 'auto' || ox === 'scroll') cands.push(el);
+			}
+			sec.nmCands = cands;
+			for (const el of cands) {
+				el.nmL = el.scrollLeft; // where each block is now: the quickest way moves boxes by how far it has moved since
+				el.nmT = el.scrollTop;
+			}
+		}
+		const out = [];
+		for (const el of sec.nmCands) if (el.isConnected) out.push({ el, b: el.getBoundingClientRect() });
+		return out;
+	}
+
+	// `always`: every full draw. Obsidian keeps the place of each match from the first time it measured it. A table (or code block) that
+	// scrolls sideways moves its text without Obsidian or this script being told (the finger moves it, the browser's own scroll to
+	// a match moves it, and taking it off the page and putting it back sets it to the start), so those saved places say where the
+	// text WAS. Moving or resizing is not the only way a saved place goes stale, so on a full draw they are all measured again.
+	freshen(rd, watched, ro, from, to, always) {
 		const secs = rd.sections;
 		const live = new Set();
 		const lo = Math.max(0, from - 8);
@@ -2032,7 +2318,7 @@ class FindStyle {
 			const hr = sec.highlightRanges;
 			if (!hr || !hr.length) continue;
 			const top = sec.el.offsetTop;
-			if (sec.nmDirty || (sec.nmTop !== undefined && sec.nmTop !== top)) for (const h of hr) h.rects = null;
+			if (always || sec.nmDirty || (sec.nmTop !== undefined && sec.nmTop !== top)) for (const h of hr) h.rects = null;
 			sec.nmDirty = false;
 			sec.nmTop = top;
 		}
@@ -2043,11 +2329,203 @@ class FindStyle {
 		}
 	}
 
+	// ----- the matches in tables and code blocks: painted by the browser --------------------------------------------------------
+	// A table (or a code block) that scrolls sideways moves its text on the graphics side, ahead of any script, so a box that a script
+	// puts over a match there can only follow it late. So for the matches inside such a block no box is used: the browser's own
+	// highlight (CSS.highlights) marks the text itself, and what it marks moves with the text on the graphics side, so it cannot lag or
+	// be anywhere else, and the block cuts it off at its edges as it cuts the text. The range of each match is made the way Obsidian
+	// makes it (the same walk over the section's text, the same offsets), so it is exactly the text Obsidian found. Obsidian's box for
+	// such a match is kept but hidden. Where the browser has no such highlight, or a range cannot be made, boxes are used as before.
+
+	natOk() {
+		if (this._natOk === undefined) {
+			try {
+				this._natOk = !!(window.CSS && CSS.highlights && typeof Highlight === 'function' && CSS.supports('selector(::highlight(x))'));
+			} catch (e) {
+				this._natOk = false;
+			}
+		}
+		return this._natOk;
+	}
+
+	// All the text nodes under an element, in order (what Obsidian's own walk collects).
+	textNodes(root) {
+		const out = [];
+		const walk = (n) => {
+			if (n.nodeType !== 3) for (let c = n.firstChild; c; c = c.nextSibling) walk(c);
+			else out.push(n);
+		};
+		walk(root);
+		return out;
+	}
+
+	// The range for the text between two offsets of those nodes' text put together, made as Obsidian makes it.
+	textRange(nodes, start, end) {
+		let r = 0;
+		let o = null;
+		let a = -1;
+		let e = null;
+		let l = -1;
+		for (let c = 0; c < nodes.length; c++) {
+			const u = r + (nodes[c].textContent || '').length;
+			if (r <= start && start <= u) {
+				o = nodes[c];
+				a = start - r;
+			}
+			if (r <= end && end <= u) {
+				e = nodes[c];
+				l = end - r;
+				break;
+			}
+			r = u;
+		}
+		if (!o || !e) return null;
+		const g = document.createRange();
+		try {
+			g.setStart(o, a);
+			g.setEnd(e, l);
+		} catch (err) {
+			return null;
+		}
+		return g;
+	}
+
+	// For every match inside a block that scrolls sideways, a copy of Obsidian's box is put inside the block, at the place of the text in
+	// it: the box has its own look (rounded, the line under it, the ring and pop of the current one), and as it is part of what the block
+	// scrolls the browser moves it with the text, so nothing lags. Each copy is checked after it is put there (does it end up where the
+	// text is?), and a match whose copy does not is marked by the browser's own highlight instead. Obsidian's own box for the match stays
+	// where it is, hidden.
+	paintNative(rd, layer, from, to, still) {
+		const kids = layer ? Array.from(layer.children) : [];
+		const r = rd.sizerEl && rd.sizerEl.offsetParent;
+		const o = r ? r.getBoundingClientRect() : null;
+		const a = r && r.instanceOf && r.instanceOf(HTMLElement) ? r.offsetWidth / Math.round(o.width) || 1 : 1;
+		const all = new Set();
+		const act = new Set();
+		const placed = [];
+		let k = 0; // the boxes are matched to the matches in the order Obsidian makes them
+		for (let l = from; l <= to; l++) {
+			if (l < 0 || l >= rd.sections.length) continue;
+			const sec = rd.sections[l];
+			if (!sec) continue;
+			sec.nmNativeBlocks = null;
+			sec.nmNativeMiss = false;
+			if (!sec.shown) continue;
+			const hr = sec.highlightRanges;
+			if (!hr || !hr.length) continue;
+			const blocks = (sec.nmCands || [])
+				.filter((el) => el.isConnected)
+				.map((el) => {
+					const b = el.getBoundingClientRect();
+					return { el, ox: b.left + el.clientLeft, oy: b.top + el.clientTop, sl: el.scrollLeft, st: el.scrollTop, layer: null };
+				});
+			let nodes = null;
+			for (const v of hr) {
+				const n = (v.rects || []).length;
+				if (blocks.length) {
+					if (!nodes) nodes = this.textNodes(sec.el);
+					const range = this.textRange(nodes, v.start, v.end);
+					const blk = range ? blocks.filter((q) => q.el.contains(range.commonAncestorContainer)).pop() : null;
+					if (blk) {
+						(sec.nmNativeBlocks = sec.nmNativeBlocks || new Set()).add(blk.el);
+						const clones = [];
+						for (let i = 0; i < n; i++) {
+							const box = kids[k + i];
+							if (!box) continue;
+							if (r && o) {
+								const rc = v.rects[i];
+								const left = rc.x / a + o.x - r.scrollLeft;
+								const top = rc.y / a + o.y - r.scrollTop;
+								const c = box.cloneNode(false); // keeps the class (is-active) and the size
+								c.style.visibility = '';
+								c.style.clipPath = '';
+								c.style.left = (left - blk.ox + blk.sl) * a + 'px';
+								c.style.top = (top - blk.oy + blk.st) * a + 'px';
+								if (!blk.layer) blk.layer = this.blockLayer(blk.el, still);
+								blk.layer.appendChild(c);
+								clones.push({ c, cx: left + rc.width / a / 2, cy: top + rc.height / a / 2 });
+							}
+							box.style.visibility = 'hidden';
+							box.nmNative = true;
+						}
+						placed.push({ v, range, clones });
+					} else if (!range) {
+						sec.nmNativeMiss = true; // its box stays, and is moved by script
+					}
+				}
+				k += n;
+			}
+		}
+		// Check the copies: one read of where they are, after all of them are in place.
+		for (const p of placed) {
+			let ok = p.clones.length > 0;
+			// Where the text of the match really is now (the browser's own answer), one middle per line of it. A copy that only agrees
+			// with the numbers it was made from proves nothing: if those were taken before the block was moved, both are wrong together.
+			let real = null;
+			try {
+				real = Array.from(p.range.getClientRects()).filter((g) => g.width > 0 && g.height > 0).map((g) => ({ x: (g.left + g.right) / 2, y: (g.top + g.bottom) / 2 }));
+			} catch (err) {
+				real = null;
+			}
+			for (const q of p.clones) {
+				// By the middle of the box: the current match is scaled about its middle for a moment when it appears.
+				const b = q.c.getBoundingClientRect();
+				const bx = (b.left + b.right) / 2;
+				const by = (b.top + b.bottom) / 2;
+				if (Math.abs(bx - q.cx) > 2.5 || Math.abs(by - q.cy) > 2.5 || !real || !real.some((g) => Math.abs(bx - g.x) <= 2.5 && Math.abs(by - g.y) <= 2.5)) {
+					ok = false;
+					break;
+				}
+			}
+			if (!ok) {
+				for (const q of p.clones) q.c.remove();
+				(p.v.active ? act : all).add(p.range);
+			}
+		}
+		this.nat.set(rd, { all: this.natOk() ? all : new Set(), act: this.natOk() ? act : new Set() });
+		this.applyNative();
+	}
+
+	// The layer a block keeps the boxes of its matches in.
+	blockLayer(el, still) {
+		const L = document.createElement('div');
+		L.className = 'search-highlight nm-hl-blk' + (still ? ' nm-find-still' : '');
+		L.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;overflow:visible;pointer-events:none;';
+		if (getComputedStyle(el).position === 'static') el.style.position = 'relative';
+		el.appendChild(L);
+		return L;
+	}
+
+	applyNative() {
+		if (!this.natOk()) return;
+		const all = new Highlight();
+		const act = new Highlight();
+		for (const set of this.nat.values()) {
+			for (const g of set.all) all.add(g);
+			for (const g of set.act) act.add(g);
+		}
+		act.priority = 1; // the current match over the others
+		if (all.size) CSS.highlights.set('nm-find-tbl', all);
+		else CSS.highlights.delete('nm-find-tbl');
+		if (act.size) CSS.highlights.set('nm-find-tbl-active', act);
+		else CSS.highlights.delete('nm-find-tbl-active');
+	}
+
+	clearNative(rd) {
+		if (!this.nat.has(rd)) return;
+		this.nat.delete(rd);
+		this.applyNative();
+	}
+
 	unhook(rd) {
 		const info = this.hooked.get(rd);
 		if (!info) return;
+		this.clearNative(rd);
 		try {
+			if (rd.sizerEl) rd.sizerEl.querySelectorAll('.nm-hl-blk').forEach((x) => x.remove());
 			if (rd.renderHighlights === info.wrapped) delete rd.renderHighlights; // back to Obsidian's own
+			if (rd.sizerEl && info.onInnerScroll) rd.sizerEl.removeEventListener('scroll', info.onInnerScroll, true);
+			if (info.timers) for (const t of info.timers) window.clearTimeout(t);
 			info.ro.disconnect();
 			info.watched.clear();
 		} catch (e) {
@@ -2140,8 +2618,25 @@ class FindStyle {
 		};
 		// Find puts the focus in its box as it opens, which is when a new bar is seen (before it is first drawn, so the glide-in
 		// starts with it). Typing is followed through the input event.
-		add('focusin', (e) => this.touch(e.target));
-		add('input', (e) => this.touch(e.target));
+		add('focusin', (e) => {
+			this.touch(e.target);
+			this.recheck(e.target);
+		});
+		add('input', (e) => {
+			this.touch(e.target);
+			this.typed(e.target);
+		});
+		// The box can hold text that was searched for in another note. Enter, a tap on the arrows or on the box then searches again
+		// in this note, first, so the answer is not "0 / 0".
+		add('keydown', (e) => {
+			if (e.key === 'Enter' && !e.isComposing) this.recheck(e.target);
+		});
+		add('click', (e) => this.recheck(e.target));
+		// Going to another note with Find open (and text in its box) searches it for that text, once the note is there.
+		const ws = this.plugin.app.workspace;
+		const onNote = () => this.noteChanged();
+		const refs = [ws.on('file-open', onNote), ws.on('active-leaf-change', onNote)];
+		this.offs.push(() => refs.forEach((ref) => ws.offref(ref)));
 		for (const bar of Array.from(document.querySelectorAll('.document-search-container'))) this.enhance(bar, false); // already open
 	}
 
@@ -2202,7 +2697,8 @@ class FindStyle {
 			}
 		});
 		field.appendChild(x);
-		it = { input, field, x, observer: null, none: false, countEl: null, refresh: null };
+		it = { input, field, x, observer: null, none: false, countEl: null, refresh: null, file: this.fileOf(bar), pending: false, pendingT: 0, text: null, loading: false, settleT: 0 };
+		it.text = this.textOf(bar, it); // the text of the note the box last searched (see settle)
 		const findCount = () => {
 			if (it.countEl && it.countEl.isConnected) return it.countEl;
 			let el = bar.querySelector('.document-search-count');
@@ -2250,8 +2746,25 @@ class FindStyle {
 				}
 			}
 			const m = /(\d+)\s*\/\s*(\d+)/.exec(text);
+			const noMatch = !!bar.querySelector('.mod-no-match');
+			// Obsidian searches 150 ms after the last key, and until then the count still says "0 / 0" (what it says when nothing
+			// matches), which flashed, and turned the box red, before the real count came. So after a key the count is held back while
+			// it says 0 / 0, until it changes or Obsidian marks the box as without a match, or for at most 450 ms.
+			if (it.pending && (text !== it.pendingText || noMatch !== it.pendingNoMatch)) this.endPending(it);
+			// "1 / 0" (match 1 of none) can only be what a note says before it has been searched for this text, for instance a note
+			// opened a moment ago: it is searched again, now and then, until the count is real.
+			const loading = !!it.loading; // a note that is still being drawn: its count is not known yet, so none is shown (see settle)
+			if (has && m && Number(m[1]) > 0 && Number(m[2]) === 0 && !it.pending && !loading && (it.heals || 0) < 8 && performance.now() - (it.healAt || 0) > 450) {
+				it.heals = (it.heals || 0) + 1;
+				it.healAt = performance.now();
+				this.searchAgain(bar, it);
+			}
+			if (m && Number(m[2]) > 0) it.heals = 0;
+			const hold = loading || (!!it.pending && !!m && Number(m[2]) === 0);
+			if (bar.classList.contains('nm-find-hold') !== hold) bar.classList.toggle('nm-find-hold', hold);
+			if (bar.classList.contains('nm-find-loading') !== loading) bar.classList.toggle('nm-find-loading', loading);
 			// "0 / 0" is what Obsidian writes when nothing matches; it also puts mod-no-match on the box.
-			const none = has && (!!bar.querySelector('.mod-no-match') || (m ? Number(m[2]) === 0 : /\bno (results|matches)\b/i.test(text)));
+			const none = has && !hold && (noMatch || (m ? Number(m[2]) === 0 : /\bno (results|matches)\b/i.test(text)));
 			if (none !== it.none) {
 				it.none = none;
 				bar.classList.toggle('nm-find-none', none);
@@ -2293,11 +2806,245 @@ class FindStyle {
 		return it;
 	}
 
+	// --- Searching for text while it is typed, and in a note that was opened after the text was typed ---
+
+	endPending(it) {
+		if (!it.pending) return;
+		it.pending = false;
+		window.clearTimeout(it.pendingT);
+		if (it.refresh) it.refresh();
+	}
+
+	typed(target) {
+		const bar = target && target.closest ? target.closest('.document-search-container') : null;
+		const it = bar ? this.items.get(bar) : null;
+		if (!it) return;
+		if (!it.input.value.length) {
+			this.endPending(it);
+			return;
+		}
+		const el = it.countEl && it.countEl.isConnected ? it.countEl : bar.querySelector('.document-search-count');
+		it.pendingText = el ? el.textContent || '' : '';
+		it.pendingNoMatch = !!bar.querySelector('.mod-no-match');
+		if (!it.synth) it.heals = 0; // a key typed by the person starts the count of retries again; the plugin's own search does not
+		if (!it.synth) it.text = this.textOf(bar, it) || it.text;
+		it.pending = true;
+		window.clearTimeout(it.pendingT);
+		it.pendingT = window.setTimeout(() => this.endPending(it), 450);
+		it.refresh();
+	}
+
+	// The note a Find bar is in now (null when it cannot be told).
+	fileOf(bar) {
+		let path = null;
+		try {
+			this.plugin.app.workspace.iterateAllLeaves((leaf) => {
+				const v = leaf.view;
+				if (v && v.containerEl && v.containerEl.contains(bar)) path = v.file ? v.file.path : null;
+			});
+		} catch (e) {
+			/* not known */
+		}
+		return path;
+	}
+
+	// The box holds text, and the note it is in is not the one it last searched.
+	stale(bar, it) {
+		const p = this.fileOf(bar);
+		return it.input.value.length > 0 && p !== null && p !== it.file;
+	}
+
+	// Obsidian's own search object for this bar (the one that counts the matches), when it can be found.
+	componentOf(bar, input) {
+		let found = null;
+		try {
+			this.plugin.app.workspace.iterateAllLeaves((leaf) => {
+				const v = leaf.view;
+				if (!v || !v.containerEl || !v.containerEl.contains(bar)) return;
+				for (const holder of [v.previewMode, v.editMode, v.currentMode, v]) {
+					const c = holder && holder.search;
+					if (c && c.searchInputEl === input && typeof c.onSearchInput === 'function') found = c;
+				}
+			});
+		} catch (e) {
+			/* not found */
+		}
+		return found;
+	}
+
+	// How many matches there should be: the text of every section, searched for the text in the box (reading view).
+	expectedCount(comp, q) {
+		try {
+			const secs = comp.renderer && comp.renderer.sections;
+			if (!secs || !q) return null;
+			const needle = q.toLowerCase();
+			let n = 0;
+			for (const sec of secs) {
+				const text = sec && sec.el ? (sec.el.textContent || '').toLowerCase() : '';
+				for (let v = 0; (v = text.indexOf(needle, v)) !== -1; v += needle.length) n++;
+			}
+			return n;
+		} catch (e) {
+			return null;
+		}
+	}
+
+	// The reading view's renderer (what draws the sections the matches are counted in), when the search object belongs to a reading view.
+	rendererOf(comp) {
+		const rd = comp && comp.renderer;
+		return rd && Array.isArray(rd.sections) ? rd : null;
+	}
+
+	// The text of the note that is in the view of this bar (reading view only; null when it cannot be told).
+	textOf(bar, it) {
+		const rd = this.rendererOf(this.componentOf(bar, it.input));
+		return rd && typeof rd.text === 'string' ? rd.text : null;
+	}
+
+	// Has the reading view finished drawing the note it holds? This is the moment Obsidian itself calls onRenderComplete: the text
+	// has been parsed (lastText is the text), nothing is queued or being parsed, and every section is drawn (`rendered` is the list
+	// of callbacks that wait for the end, and is null again once the last one is done). A reading view that is not on screen is
+	// never drawn, so it never gets there. Anything that is not a reading view has nothing to wait for.
+	renderDone(rd) {
+		try {
+			if (!rd) return true;
+			return rd.lastText === rd.text && !rd.queued && !rd.parsing && rd.rendered === null;
+		} catch (e) {
+			return true;
+		}
+	}
+
+	// Searches again with the text that is in the box. Obsidian's reading view only counts the matches again when the note's text or
+	// the text in the box has changed since it last counted, and it counts what is drawn at that moment: a section that is not drawn
+	// yet is empty and has no matches. So the search object is made to forget the text it last counted for, and is asked at once
+	// (no 150 ms wait). If the object cannot be found, a key is sent to the box, which is what Obsidian does when one is typed.
+	searchAgain(bar, it) {
+		if (!it || !it.input.isConnected || !it.input.value.length) return;
+		it.file = this.fileOf(bar);
+		const comp = this.componentOf(bar, it.input);
+		const rd = this.rendererOf(comp);
+		if (rd && typeof rd.text === 'string') it.text = rd.text;
+		if (comp) {
+			try {
+				if ('lastQuery' in comp) comp.lastQuery = null;
+				comp.onSearchInput();
+				if (it.refresh) it.refresh();
+				return;
+			} catch (e) {
+				/* the key below */
+			}
+		}
+		it.synth = true;
+		it.input.dispatchEvent(new Event('input', { bubbles: true }));
+		it.synth = false;
+	}
+
+	recheck(target) {
+		const bar = target && target.closest ? target.closest('.document-search-container') : null;
+		const it = bar ? this.items.get(bar) : null;
+		if (!it) return;
+		if (it.loading) return; // the note is still being drawn: it is searched once, when it is (see settle)
+		const el = it.countEl && it.countEl.isConnected ? it.countEl : bar.querySelector('.document-search-count');
+		const m = /(\d+)\s*\/\s*(\d+)/.exec(el ? el.textContent || '' : '');
+		if (this.stale(bar, it) || (m && Number(m[1]) > 0 && Number(m[2]) === 0 && it.input.value.length)) this.searchAgain(bar, it);
+	}
+
+	// Where a change of note stands for one Find bar: has the note changed since the box last searched (`moved`), and is the new
+	// note there and drawn (`ready`).
+	settleState(bar, it) {
+		const comp = this.componentOf(bar, it.input);
+		const rd = this.rendererOf(comp);
+		const file = this.fileOf(bar);
+		const newFile = file !== null && file !== it.file;
+		const newText = !!rd && typeof it.text === 'string' && rd.text !== it.text;
+		// From the moment the new file is named to the moment its text is put in the view, the view still holds the old note.
+		const textIn = !rd || !newFile || typeof it.text !== 'string' || rd.text !== it.text || performance.now() - it.settleStart > 1500;
+		return { comp, rd, moved: newFile || newText, ready: textIn && this.renderDone(rd) };
+	}
+
+	settled(it) {
+		window.clearTimeout(it.settleT);
+		it.settleT = 0;
+		it.verifyUntil = 0;
+		if (it.loading) {
+			it.loading = false;
+			if (it.refresh) it.refresh();
+		}
+	}
+
+	// After going to another note (with text in the box). Obsidian's reading view counts a note's matches from what is drawn when it
+	// counts, and draws a note a few sections at a time (and a long one is first parsed, which takes a while), so a note searched
+	// at once, or again and again while it is drawn, is counted short (or at none: "0 / 0") and the view is moved to the first match
+	// again each time, which is what shook the screen. Instead the box waits, with its count held back, until the note has been drawn
+	// to the end, and then searches it once: one count, one move to the first match. Then, for a moment, the count is checked against
+	// the text on the page and put right if something was added to the page after it was drawn (and the person has not moved on).
+	noteChanged() {
+		for (const [bar, it] of this.items) {
+			if (!bar.isConnected || !it.input.value.length || it.pending) continue;
+			this.settle(bar, it);
+		}
+	}
+
+	settle(bar, it) {
+		const now = performance.now();
+		it.settleStart = now;
+		it.settleEnd = now + 8000; // a view that never finishes (not on screen, or something in the note never loads) is searched as it is
+		const st = this.settleState(bar, it);
+		if (!st.moved && !it.loading) return; // the same note (the side bar opened, another pane got the focus): nothing to search
+		if (!it.loading) {
+			it.loading = true;
+			it.verifyUntil = 0;
+			it.verifies = 0;
+			if (it.refresh) it.refresh();
+		}
+		if (it.settleT) return; // already waiting
+		const tick = () => {
+			it.settleT = 0;
+			if (it.dead) return;
+			if (!bar.isConnected || !it.input.isConnected || !it.input.value.length || it.pending) {
+				this.settled(it); // gone, emptied, or being typed in: Obsidian's own search follows the keys
+				return;
+			}
+			const at = performance.now();
+			const s = this.settleState(bar, it);
+			if (it.loading) {
+				if (s.ready || at > it.settleEnd) {
+					it.loading = false;
+					this.searchAgain(bar, it);
+					it.verifies = 0;
+					it.verifyUntil = at + 1500;
+					if (it.refresh) it.refresh();
+				}
+				it.settleT = window.setTimeout(tick, it.loading ? 40 : 150);
+				return;
+			}
+			if (at > (it.verifyUntil || 0)) return;
+			// the check: the count against the text on the page
+			const el = it.countEl && it.countEl.isConnected ? it.countEl : bar.querySelector('.document-search-count');
+			const m = /(\d+)\s*\/\s*(\d+)/.exec(el ? el.textContent || '' : '');
+			if (s.rd) {
+				const want = this.expectedCount(s.comp, it.input.value);
+				const have = Array.isArray(s.comp.highlightRanges) ? s.comp.highlightRanges.length : 0;
+				if (s.ready && want !== null && want !== have && (s.comp.selectedRange || 0) <= 0 && (it.verifies || 0) < 2) {
+					it.verifies = (it.verifies || 0) + 1;
+					this.searchAgain(bar, it);
+				}
+			} else if (m && Number(m[2]) === 0 && (it.verifies || 0) < 1 && at - (it.verifyUntil - 1500) > 200) {
+				it.verifies = 1; // not a reading view: its count cannot be checked, but "0" gets one more try
+				this.searchAgain(bar, it);
+			}
+			it.settleT = window.setTimeout(tick, 150);
+		};
+		it.settleT = window.setTimeout(tick, 30);
+	}
+
 	release(bar, it) {
 		try {
+			window.clearTimeout(it.pendingT);
+			window.clearTimeout(it.settleT);
 			if (it.cancel) it.cancel();
 			if (it.observer) it.observer.disconnect();
-			bar.classList.remove('nm-find-sr', 'nm-find-has', 'nm-find-none');
+			bar.classList.remove('nm-find-sr', 'nm-find-has', 'nm-find-none', 'nm-find-hold', 'nm-find-loading');
 			it.field.classList.remove('nm-find-field');
 			if (it.countEl) it.countEl.classList.remove('nm-find-count');
 			if (it.x) it.x.remove();
@@ -4208,6 +4955,7 @@ class AttachmentsFeature {
 		this.ignoredSet = new Set();
 		this.hooked = new Map(); // Files explorer tree -> function that puts its filter back
 		this.ribbon = null;
+		this.cmdAdded = false;
 	}
 
 	get s() {
@@ -4230,15 +4978,7 @@ class AttachmentsFeature {
 			this.viewError = e && e.message ? e.message : String(e);
 			console.error('My Note Minimap: attachments view', e);
 		}
-		p.addCommand({
-			id: 'open-attachments',
-			name: 'Open Attachments',
-			checkCallback: (checking) => {
-				if (!this.enabled) return false; // not in the command palette while it is off
-				if (!checking) void this.activate();
-				return true;
-			},
-		});
+		this.syncCommand();
 		const refresh = debounce(() => {
 			if (this.on) this.updateExplorerHiding();
 		}, 300, true);
@@ -4252,8 +4992,39 @@ class AttachmentsFeature {
 		this.sync();
 	}
 
+	// The command exists only while the feature is on. Obsidian's own lists of commands (the + menu on a phone, the toolbar)
+	// show every command that exists without asking whether it is available, so a command that stays registered while the
+	// feature is off still sits in them and only says "switched off" when it is tapped. A command pinned there is remembered by
+	// Obsidian, and it comes back by itself when the feature is switched on again.
+	syncCommand() {
+		const p = this.plugin;
+		const id = (p.manifest && p.manifest.id ? p.manifest.id : 'my-note-minimap') + ':open-attachments';
+		if (this.enabled && !this.cmdAdded) {
+			p.addCommand({
+				id: 'open-attachments',
+				name: 'Open Attachments',
+				checkCallback: (checking) => {
+					if (!this.enabled) return false;
+					if (!checking) void this.activate();
+					return true;
+				},
+			});
+			this.cmdAdded = true;
+		} else if (!this.enabled && this.cmdAdded) {
+			try {
+				const cmds = this.app.commands;
+				if (cmds && typeof cmds.removeCommand === 'function') cmds.removeCommand(id);
+				else if (cmds && cmds.commands) delete cmds.commands[id];
+			} catch (e) {
+				/* it stays, and only says that Attachments is off when tapped */
+			}
+			this.cmdAdded = false;
+		}
+	}
+
 	// Starts or stops the parts to match the setting. Safe to call at any time.
 	sync() {
+		this.syncCommand();
 		const want = this.isReady && this.enabled;
 		if (want && !this.on) this.start();
 		else if (!want && this.on) this.stop(true);
@@ -4465,6 +5236,7 @@ class AttachmentsView extends ItemView {
 		};
 		input.addEventListener('input', apply);
 		clear.addEventListener('click', () => {
+			srPulse(field);
 			input.value = '';
 			apply();
 			input.focus();
@@ -4473,6 +5245,7 @@ class AttachmentsView extends ItemView {
 			if (e.key === 'Escape' && input.value) {
 				e.preventDefault();
 				e.stopPropagation(); // clears the filter first
+				srPulse(field);
 				input.value = '';
 				apply();
 			} else if (e.key === 'Enter') {
@@ -4539,26 +5312,13 @@ class AttachmentsView extends ItemView {
 			setIcon(art, gi ? 'search-x' : 'search');
 			empty.createDiv({ cls: 'nm-sr-empty-title', text: 'No attachments match \u201c' + this.query + '\u201d' });
 			empty.createDiv({ cls: 'nm-sr-empty-hint', text: 'Try a shorter or different word.' });
-			if (animate && !prefersReducedMotion() && empty.animate) {
-				empty.animate([{ opacity: 0, transform: 'translateY(10px) scale(0.98)' }, { opacity: 1, transform: 'translateY(0) scale(1)' }], { duration: 300, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'backwards' });
-			}
+			if (animate) srEmptyIn(empty);
 			return;
 		}
 		this.renderChildren(this.tree, root);
 		this.highlight();
 		// Rows rise into place one after another after a change (a short, single motion, never a loop).
-		if (animate && !prefersReducedMotion()) {
-			let i = 0;
-			for (const el of Array.from(this.tree.children)) {
-				if (!el.animate) continue;
-				el.animate([{ opacity: 0, transform: 'translateY(10px)' }, { opacity: 1, transform: 'translateY(0)' }], {
-					duration: 260,
-					delay: Math.min(i++, 8) * 30,
-					easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)',
-					fill: 'backwards',
-				});
-			}
-		}
+		if (animate) srRise(Array.from(this.tree.children));
 	}
 
 	// Folder tree of non-Markdown files, pruned by the filter and the settings.
@@ -4769,6 +5529,7 @@ class NoteMinimapPlugin extends Plugin {
 		}
 		this.settings.searchFind = this.settings.searchFind === true;
 		delete this.settings.findStyle; // an old switch for the Find bar look: the look is always on now
+		delete this.settings.hideOnMobile; // an old switch that turned the minimap off on phones and tablets: removed, so a saved "on" cannot hide it
 		this.settings.taOn = this.settings.taOn === true;
 		this.settings.taWrap = this.settings.taWrap !== false;
 		this.settings.taPill = this.settings.taPill !== false;
@@ -6551,8 +7312,7 @@ class NoteMinimapPlugin extends Plugin {
 		const file = view.file;
 		const hidden =
 			!file ||
-			this.isExcluded(file.path) ||
-			(Platform.isMobile && this.settings.hideOnMobile);
+			this.isExcluded(file.path);
 
 		let st = this.states.get(view);
 		if (hidden) {
@@ -9950,6 +10710,7 @@ class MinimapSettingTab extends PluginSettingTab {
 			this.runSearch(input.value, false);
 		});
 		clear.addEventListener('click', () => {
+			srPulse(field);
 			input.value = '';
 			this._query = '';
 			this.runSearch('', false);
@@ -9959,6 +10720,7 @@ class MinimapSettingTab extends PluginSettingTab {
 			if (e.key === 'Escape' && input.value) {
 				e.preventDefault();
 				e.stopPropagation(); // clears the search first, instead of closing the settings
+				srPulse(field);
 				input.value = '';
 				this._query = '';
 				this.runSearch('', false);
@@ -10132,8 +10894,8 @@ class MinimapSettingTab extends PluginSettingTab {
 			if (!el.animate || !el.getClientRects().length) continue;
 			try {
 				el.animate([{ transform: 'translateY(' + shift + 'px)' }, { transform: 'translateY(0)' }], {
-					duration: 460,
-					easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+					duration: 420,
+					easing: SR_EASE,
 					composite: 'add',
 				});
 			} catch (err) {
@@ -10176,6 +10938,13 @@ class MinimapSettingTab extends PluginSettingTab {
 			for (const el of items) el.classList.remove('nm-sr-hide');
 			sr.empty.addClass('nm-hidden');
 			sr.count.setText('');
+			// Clearing the box brings the rows back the way the bookmark and attachment lists do: from the top, rising into place
+			// one after another (a short, single motion). Rows that stayed on screen are not moved again.
+			if (!instant) {
+				const bx = this.scrollBox();
+				if (bx) bx.scrollTop = 0;
+				srRise(items.filter((el) => !before.has(el) && el.getClientRects().length));
+			}
 			return;
 		}
 
@@ -10239,21 +11008,9 @@ class MinimapSettingTab extends PluginSettingTab {
 		if (!instant && box) box.scrollTop = 0;
 
 		// Rows that were hidden a moment ago rise into place one after another (a short, single motion, never a loop).
-		const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-		if (instant || reduced) return;
-		let i = 0;
-		for (const el of items) {
-			if (!shown.has(el) || before.has(el) || !el.animate) continue;
-			el.animate([{ opacity: 0, transform: 'translateY(10px)' }, { opacity: 1, transform: 'translateY(0)' }], {
-				duration: 260,
-				delay: Math.min(i++, 8) * 30,
-				easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)',
-				fill: 'backwards',
-			});
-		}
-		if (n === 0 && !wasEmpty && sr.empty.animate) {
-			sr.empty.animate([{ opacity: 0, transform: 'translateY(10px) scale(0.98)' }, { opacity: 1, transform: 'translateY(0) scale(1)' }], { duration: 300, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'backwards' });
-		}
+		if (instant) return;
+		srRise(items.filter((el) => shown.has(el) && !before.has(el)));
+		if (n === 0 && !wasEmpty) srEmptyIn(sr.empty);
 	}
 
 	// ----- hidden commands in the search box ------------------------------------------------------------------------
@@ -10292,10 +11049,7 @@ class MinimapSettingTab extends PluginSettingTab {
 		sr.art.empty();
 		if (icon === 'paperclip-off') this.paperclipOff(sr.art);
 		else setIcon(sr.art, icon);
-		const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-		if (!reduced && sr.empty.animate) {
-			sr.empty.animate([{ opacity: 0, transform: 'translateY(10px) scale(0.98)' }, { opacity: 1, transform: 'translateY(0) scale(1)' }], { duration: 300, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'backwards' });
-		}
+		srEmptyIn(sr.empty);
 	}
 
 	// A paperclip with a line cutting through it (Obsidian has no such icon). The line has a gap of the circle's colour on
@@ -11191,16 +11945,6 @@ class MinimapSettingTab extends PluginSettingTab {
 			);
 
 		new Setting(containerEl).setName('Other').setHeading();
-
-		new Setting(containerEl)
-			.setName('Hide on mobile')
-			.setDesc('Turns the minimap off on phones and tablets.')
-			.addToggle((t) =>
-				t.setValue(p.settings.hideOnMobile).onChange(async (v) => {
-					p.settings.hideOnMobile = v;
-					await p.saveSettings();
-				})
-			);
 
 		this.renderExclusions(containerEl);
 
