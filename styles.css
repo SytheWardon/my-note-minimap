@@ -3071,9 +3071,10 @@ body.is-android {
 	transition: opacity 170ms ease-in;
 }
 
-.nm-find-leaving .cm-highlight.obsidian-search-match-highlight {
-	background-color: transparent !important;
-	outline-color: transparent !important;
-	animation: none !important;
+/* (More specific than the match look above, in each of its forms, so it wins without forcing.) */
+body.nm-find-look .nm-find-leaving span.cm-highlight.obsidian-search-match-highlight {
+	background-color: transparent;
+	outline-color: transparent;
+	animation: none;
 	transition: background-color 170ms ease-in, outline-color 170ms ease-in;
 }
