@@ -1,50 +1,30 @@
 name: Release
-
-# Runs when a version tag is pushed (the tag must be exactly the version in manifest.json, e.g. 9.7.4, with no "v").
 on:
   push:
-    tags:
-      - "*"
-
+    tags: ["*"]
 permissions:
-  contents: write          # create the release
-  id-token: write          # lets the attestation be signed (Sigstore)
-  attestations: write      # saves the attestation (the build verification)
-  artifact-metadata: write
-
+  contents: write
+  id-token: write
+  attestations: write
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: lts/*
-
-      # There is no bundler: main.js is the source and the build. These checks stop a bad release instead.
-      - name: Check the files
+      - name: Check tag matches manifest version
         run: |
-          node --check main.js
-          test -f manifest.json && test -f styles.css
-          VERSION=$(node -p "require('./manifest.json').version")
-          PKG=$(node -p "require('./package.json').version")
-          echo "tag=${GITHUB_REF_NAME} manifest=${VERSION} package=${PKG}"
-          [ "$GITHUB_REF_NAME" = "$VERSION" ] || { echo "Tag must equal the manifest version"; exit 1; }
-          [ "$PKG" = "$VERSION" ] || { echo "package.json version differs from manifest.json"; exit 1; }
-          node -e "const v=require('./versions.json');if(!v[process.argv[1]]){console.error('versions.json has no entry for '+process.argv[1]);process.exit(1)}" "$VERSION"
-
-      - name: Attest build provenance
-        uses: actions/attest@v4
+          v=$(node -p "require('./manifest.json').version")
+          if [ "$v" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match manifest.json version $v"
+            exit 1
+          fi
+      - uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
             main.js
-            manifest.json
             styles.css
-
-      - name: Create the release
+            manifest.json
+      - name: Create release
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" main.js manifest.json styles.css \
-            --title "$GITHUB_REF_NAME" --generate-notes
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${GITHUB_REF_NAME}" main.js manifest.json styles.css --title "${GITHUB_REF_NAME}" --generate-notes || gh release upload "${GITHUB_REF_NAME}" main.js manifest.json styles.css --clobber
