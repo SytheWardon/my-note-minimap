@@ -28,7 +28,7 @@ const UPDATE_EVERY_MS = 24 * 60 * 60 * 1000; // the automatic check runs at most
 // The version of this code. It travels inside main.js, so it is always the version that is actually running (Obsidian
 // only reads manifest.json at start-up, and reading it from disk ourselves caused a hitch). Keep it equal to the
 // version in manifest.json; the release workflow refuses to publish if they differ.
-const PLUGIN_VERSION = '10.0.0';
+const PLUGIN_VERSION = '10.2.0';
 
 // 1 if version a is newer than b, -1 if older, 0 if the same ("1.2.3" style, a leading "v" is ignored).
 function cmpVer(a, b) {
@@ -3559,11 +3559,53 @@ class OutlineSearch {
 	// the rows that appear in the next moments rise into place.
 	kick(it, rise) {
 		const now = performance.now();
-		if (rise) it.risingUntil = now + 900;
+		if (rise) {
+			it.risingUntil = now + 900;
+			it.needTop = true; // brought back to the first match in the very frame the filter lands, not before (see toTop)
+		}
 		it.pollUntil = now + 800;
 		this.refresh(it);
 		for (const t of it.timers) window.clearTimeout(t);
 		it.timers = [window.setTimeout(() => this.refreshNow(it, true), 850)];
+	}
+
+	// The filter has landed: Obsidian filtered with the text that is in the box (its search query is that text), as opposed to the
+	// moments after a key when the list still shows the text before.
+	landed(it) {
+		const q = it.input.value;
+		const sq = it.view.searchQuery;
+		return q ? !!sq && sq.query === q : !sq;
+	}
+
+	// Brings the list back to its first match. This is done in the frame the filter lands, never at the key itself: at the key the rows
+	// drawn are those of the text before, placed where the list was scrolled to, so a jump then shows an empty list for a frame, then
+	// the old rows at the top, and then the new ones. Straight away and not eased, since the rows below are being replaced; and the
+	// list is laid out once for the new place (Obsidian does it 50 ms later by itself, and until then the rows are where they were).
+	toTop(it) {
+		it.needTop = false;
+		const view = it.view;
+		const inf = view && view.tree && view.tree.infinityScroll;
+		const list = [];
+		if (inf && inf.scrollEl) list.push(inf.scrollEl);
+		let el = view && view.contentEl;
+		for (let i = 0; el && i < 6; i++, el = el.parentElement) {
+			list.push(el);
+			if (el === view.containerEl) break;
+		}
+		let moved = false;
+		for (const sc of list) {
+			if (sc.scrollTop > 0) {
+				sc.scrollTop = 0;
+				moved = true;
+			}
+		}
+		if (moved && inf && typeof inf.compute === 'function') {
+			try {
+				inf.compute();
+			} catch (e) {
+				/* Obsidian lays it out itself a moment later */
+			}
+		}
 	}
 
 	// Several changes can arrive in one burst: they are folded into one look per frame.
@@ -3618,6 +3660,8 @@ class OutlineSearch {
 			}
 			// else: the filter has not caught up with the text yet, so the last answer stays (and is asked again next frame)
 		}
+		if (it.needTop && this.landed(it)) this.toTop(it); // the filter landed without a row changing
+		if (giveUp) it.needTop = false; // the filter never landed (a text it could not use): the list stays where it is
 		const pending = q ? !this.countMatches(it.view, q) : !!it.view.searchQuery;
 		if (pending && !giveUp && performance.now() < it.pollUntil) this.refresh(it);
 		if (it.count.textContent !== text) it.count.textContent = text;
@@ -3637,7 +3681,13 @@ class OutlineSearch {
 	// never the row's own box, because the Outline measures its rows to place them and a row moved or scaled while measured is placed
 	// wrongly. (A single motion, never a loop.)
 	onRows(it, recs) {
-		if (it.dead || performance.now() > it.risingUntil || prefersReducedMotion()) return;
+		if (it.dead) return;
+		// Rows drawn before the filter has landed are those of the text before (the list is only redrawn): they neither rise nor move
+		// the list, so nothing is shown twice.
+		if (!this.landed(it)) return;
+		if (it.needTop) this.toTop(it); // the filter has just changed the rows: the first match goes on top, in this very frame
+		if (it.evalQ !== it.input.value) this.refreshNow(it, false); // and the count, the red line and the message change in this frame too
+		if (performance.now() > it.risingUntil || prefersReducedMotion()) return;
 		const items = new Set();
 		for (const r of recs) {
 			if (r.type === 'childList') {
@@ -3662,7 +3712,7 @@ class OutlineSearch {
 		let i = 0;
 		for (const self of rows) {
 			if (!self.animate) continue;
-			const opts = { duration: 420, delay: Math.min(i++, 10) * 28, easing: SR_EASE, fill: 'backwards' };
+			const opts = { duration: 420, delay: Math.min(i++, 8) * 18, easing: SR_EASE, fill: 'backwards' };
 			self.animate([{ opacity: 0 }, { opacity: 1 }], opts);
 			const inner = self.querySelector('.tree-item-inner');
 			if (inner) inner.animate([{ transform: 'translateY(14px) scale(0.985)' }, { transform: 'translateY(0) scale(1)' }], opts);
