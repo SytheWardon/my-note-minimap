@@ -28,7 +28,7 @@ const UPDATE_EVERY_MS = 24 * 60 * 60 * 1000; // the automatic check runs at most
 // The version of this code. It travels inside main.js, so it is always the version that is actually running (Obsidian
 // only reads manifest.json at start-up, and reading it from disk ourselves caused a hitch). Keep it equal to the
 // version in manifest.json; the release workflow refuses to publish if they differ.
-const PLUGIN_VERSION = '9.6.3';
+const PLUGIN_VERSION = '9.7.4';
 
 // 1 if version a is newer than b, -1 if older, 0 if the same ("1.2.3" style, a leading "v" is ignored).
 function cmpVer(a, b) {
@@ -1521,17 +1521,26 @@ function prefersReducedMotion() {
 // rows rise a little and settle, one after another, with a long soft landing (a quint ease-out). A single motion, never a loop.
 const SR_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
 
+// Only what is on screen is animated. A search that is cleared can bring back a hundred rows at once; each animated row is a graphics
+// layer of its own, which is what made the weaker phone lag and the warm one stutter. Rows below the fold are in place, with nothing
+// to see, by the time anyone scrolls to them. At most SR_RISE_MAX rows move, and the stagger counts only the rows that do.
+const SR_RISE_MAX = 16;
+
 function srRise(els) {
 	if (prefersReducedMotion()) return;
+	const vh = window.innerHeight || 800;
 	let i = 0;
 	for (const el of els) {
 		if (!el || !el.animate) continue;
+		const r = el.getBoundingClientRect(); // the layout is worked out once for all of them
+		if ((!r.width && !r.height) || r.bottom < 0 || r.top > vh) continue;
 		el.animate([{ opacity: 0, transform: 'translateY(14px) scale(0.985)' }, { opacity: 1, transform: 'translateY(0) scale(1)' }], {
 			duration: 420,
-			delay: Math.min(i++, 10) * 28,
+			delay: Math.min(i, 10) * 28,
 			easing: SR_EASE,
 			fill: 'backwards',
 		});
+		if (++i >= SR_RISE_MAX) break;
 	}
 }
 
@@ -1549,6 +1558,34 @@ function srPulse(field) {
 	if (prefersReducedMotion() || !field || !field.animate) return;
 	field.animate([{ scale: '1' }, { scale: '0.985', offset: 0.28 }, { scale: '1' }], { duration: 360, easing: SR_EASE });
 }
+
+// Swiping sideways in a search box is for the text (moving the cursor, selecting), not for Obsidian's own swipe, which slides the
+// sidebars and the note. Obsidian's swipe handler skips anything inside an element marked data-ignore-swipe (it does the same for its
+// sliders and resize handles), so the search bars carry that mark. `own` is false when the element already had it before us.
+function srNoSwipe(el) {
+	if (!el || !el.dataset) return false;
+	if (el.dataset.ignoreSwipe === 'true') return false;
+	el.dataset.ignoreSwipe = 'true';
+	return true;
+}
+
+// Putting the keyboard away (the back gesture) leaves the box focused, so it keeps its focus colour, and the next tap anywhere near
+// it (the buttons at the bottom, the view switcher) hands the focus back and brings the keyboard up again. So the box lets go of the
+// focus when the keyboard goes. `isMine(input)` says which boxes. Returns the function that stops listening.
+function srLetGoWithKeyboard(isMine) {
+	const fn = () =>
+		window.setTimeout(() => {
+			const a = document.activeElement;
+			if (a && a.tagName === 'INPUT' && isMine(a)) a.blur();
+		}, 30);
+	window.addEventListener('keyboardDidHide', fn);
+	return () => window.removeEventListener('keyboardDidHide', fn);
+}
+
+// Closing Find (see FindStyle.leave): how long the field and buttons take to rise away and fade. The note then glides up for as long as
+// the bars take to slide away (a little less), and the same safety applies as everywhere else: whatever happens to the animation, Find
+// is closed shortly after, so it can never get stuck open.
+const FIND_LEAVE_MS = 170;
 
 class BookmarksModal extends Modal {
 	constructor(app, bm) {
@@ -2677,6 +2714,7 @@ class FindStyle {
 		if (!field) return null;
 		bar.classList.add('nm-find-sr');
 		field.classList.add('nm-find-field');
+		const ownSwipe = srNoSwipe(bar); // a sideways swipe in the bar moves the cursor, it does not slide the note
 		// The X inside the field, like the other search bars: it turns in when there is text in the box and clears it, and turns
 		// away when the box is empty. (Closing Find is then left to Obsidian's own close X at the end of the buttons, which the
 		// style sheet shows only while the box is empty; the branch below that closes Find is a safety net.)
@@ -2697,7 +2735,7 @@ class FindStyle {
 			}
 		});
 		field.appendChild(x);
-		it = { input, field, x, observer: null, none: false, countEl: null, refresh: null, file: this.fileOf(bar), pending: false, pendingT: 0, text: null, loading: false, settleT: 0 };
+		it = { ownSwipe, input, field, x, observer: null, none: false, countEl: null, refresh: null, file: this.fileOf(bar), pending: false, pendingT: 0, text: null, loading: false, settleT: 0 };
 		it.text = this.textOf(bar, it); // the text of the note the box last searched (see settle)
 		const findCount = () => {
 			if (it.countEl && it.countEl.isConnected) return it.countEl;
@@ -2798,6 +2836,15 @@ class FindStyle {
 		} catch (e) {
 			it.observer = null;
 		}
+		// A tap on the close X is noted before Obsidian hears it (capture phase), and Find is told to close the slow way (see leave).
+		it.onCloseTap = (e) => {
+			const t = e.target;
+			if (t && t.closest && t.closest('.document-search-close-button')) {
+				it.userClose = performance.now();
+				this.hookClose(bar, it);
+			}
+		};
+		bar.addEventListener('click', it.onCloseTap, true);
 		this.items.set(bar, it);
 		// The field glides in. (Only the field moves: the bar itself keeps its place, because the minimap strip measures it.)
 		if (animate && !prefersReducedMotion() && field.animate) {
@@ -3038,18 +3085,615 @@ class FindStyle {
 		it.settleT = window.setTimeout(tick, 30);
 	}
 
+	// Find closes through one method of Obsidian's search object (`close` in a reading view, `hide` in the editor), which takes the bar
+	// off the page at once, so the note jumps up by the height of the bar. That method is replaced, on this object only, by one that
+	// lets the bar leave first (see leave) and then does what Obsidian does. Only when it is the person's tap on the X that closes
+	// Find: Find closed for any other reason (the note is closed, another file is opened) goes through as before, at once.
+	hookClose(bar, it) {
+		const comp = this.componentOf(bar, it.input);
+		if (!comp || comp.nmCloseHooked) return;
+		const key = typeof comp.hide === 'function' ? 'hide' : typeof comp.close === 'function' ? 'close' : null;
+		if (!key) return;
+		const orig = comp[key];
+		const self = this;
+		comp.nmCloseHooked = true;
+		comp[key] = function (...args) {
+			const mine = self.items.get(bar);
+			const run = () => orig.apply(comp, args);
+			if (!mine || mine.leaving || !mine.userClose || performance.now() - mine.userClose > 700 || !bar.isConnected || !bar.offsetHeight || prefersReducedMotion()) {
+				if (mine && mine.leaving) return; // already on its way out: a second tap does nothing
+				return run();
+			}
+			mine.userClose = 0;
+			self.leave(bar, mine, run);
+		};
+	}
+
+	glideMs() {
+		const b = parseFloat(document.body.style.getPropertyValue('--nm-bars-ms')) || 450;
+		return Math.round(Math.max(260, Math.min(420, b * 0.85)));
+	}
+
+	// The bar leaves the way it came (compare the glide in `enhance`): its field and buttons rise a little and fade, the match marks
+	// fade with them and the line under the bar with them. Then Find really closes, and the note, which would jump up by the height of
+	// the bar, is put back where it was and glides up into its place, with the minimap strip gliding with it (findFlip, the same ease
+	// and time as the bars sliding away, see syncBarsUp). Only opacity and transform move: the bar itself keeps its size and place
+	// until it is gone, because the minimap strip measures it. The keyboard goes down at the start, so it leaves with the bar.
+	leave(bar, it, done) {
+		const p = this.plugin;
+		const host = bar.parentElement;
+		const next = bar.nextElementSibling;
+		const barH = bar.getBoundingClientRect().height;
+		const top0 = next ? next.getBoundingClientRect().top : null;
+		it.leaving = true;
+		bar.style.pointerEvents = 'none';
+		try {
+			if (document.activeElement === it.input) it.input.blur();
+		} catch (e) {
+			/* nothing to lower */
+		}
+		if (host) host.classList.add('nm-find-leaving');
+		const anims = [];
+		try {
+			for (const el of Array.from(bar.children)) {
+				if (!el.animate) continue;
+				anims.push(
+					el.animate([{ opacity: 1, transform: 'translateY(0)' }, { opacity: 0, transform: 'translateY(-8px)' }], { duration: FIND_LEAVE_MS, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' })
+				);
+			}
+			const cs = getComputedStyle(bar);
+			if (bar.animate && parseFloat(cs.borderBottomWidth) > 0) {
+				anims.push(bar.animate([{ borderBottomColor: cs.borderBottomColor }, { borderBottomColor: 'transparent' }], { duration: FIND_LEAVE_MS, easing: 'ease-in', fill: 'forwards' }));
+			}
+		} catch (e) {
+			/* the safety below closes it */
+		}
+		let over = false;
+		let safety = 0;
+		const finish = () => {
+			if (over) return;
+			over = true;
+			window.clearTimeout(safety);
+			const ms = this.glideMs();
+			const ease = 'cubic-bezier(0.22, 0.9, 0.25, 1)';
+			if (p) p.findFlip = { until: performance.now() + ms + 100, ms, easing: ease, fn: cubicBezier(0.22, 0.9, 0.25, 1) };
+			try {
+				done(); // Find really closes: the bar is off the page and the note is where it will stay
+			} catch (e) {
+				/* Obsidian's own close failed: nothing more to do here */
+			}
+			for (const a of anims) {
+				try {
+					a.cancel();
+				} catch (e) {
+					/* gone */
+				}
+			}
+			bar.style.pointerEvents = '';
+			it.leaving = false;
+			if (host) host.classList.remove('nm-find-leaving');
+			let glided = false;
+			try {
+				if (!prefersReducedMotion() && next && next.isConnected && next.animate && top0 !== null) {
+					const d = top0 - next.getBoundingClientRect().top; // how far the note jumped up
+					if (d > 1 && Math.abs(d - barH) < 8) {
+						next.animate([{ transform: 'translateY(' + d + 'px)' }, { transform: 'translateY(0)' }], { duration: ms, easing: ease });
+						glided = true;
+					}
+				}
+			} catch (e) {
+				glided = false;
+			}
+			// The strip is placed again now, in the same moment, so it glides with the note instead of jumping ahead of it.
+			try {
+				if (p && p.states) for (const st of p.states.values()) if (p.syncFind(st) && !st.running) p.updateViewport(st);
+			} catch (e) {
+				/* the next measure puts it right */
+			}
+			if (!glided && p) p.findFlip = null;
+		};
+		safety = window.setTimeout(finish, FIND_LEAVE_MS + 140);
+		if (anims.length) anims[0].onfinish = finish;
+		else finish();
+	}
+
 	release(bar, it) {
 		try {
 			window.clearTimeout(it.pendingT);
 			window.clearTimeout(it.settleT);
+			if (it.onCloseTap) bar.removeEventListener('click', it.onCloseTap, true);
 			if (it.cancel) it.cancel();
 			if (it.observer) it.observer.disconnect();
 			bar.classList.remove('nm-find-sr', 'nm-find-has', 'nm-find-none', 'nm-find-hold', 'nm-find-loading');
+			if (it.ownSwipe) delete bar.dataset.ignoreSwipe;
 			it.field.classList.remove('nm-find-field');
 			if (it.countEl) it.countEl.classList.remove('nm-find-count');
 			if (it.x) it.x.remove();
 		} catch (e) {
 			/* the bar is gone */
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Outline search look
+//
+// The search box of the Outline pane (the search button in the pane's buttons opens it above the headings) is Obsidian's own
+// (the same box the Files, Tags and Bookmarks lists use), so, like the Find bar, it is not built here: it is recognised and
+// tagged, and the look and motion are done in the style sheet. It has the motion of the other search bars (the Attachments
+// filter, the settings search, the Find bar) but not their pill: only the search icon, the box, and the line under it.
+//   - the box glides in when the search opens; the icon turns to the accent colour and the line to the accent colour with a faint
+//     glow while the box has the focus;
+//   - a result count (headings that match) fades in beside the clear button once something is typed; the clear button turns in
+//     and away with the text, and gives a small press when tapped;
+//   - when no heading matches, the icon, the line and the count turn red, the box gives a small nudge, and a "nothing matches"
+//     message rises into the empty list (Obsidian shows nothing there);
+//   - after each change the headings rise into place one after another, and the matched words are marked like the other searches;
+//   - touching anything outside the box lets go of the focus, so the keyboard goes away and the list can be scrolled.
+// What matches is never decided here: the headings are counted with the very query object the Outline filters with, so the count
+// and the red line always agree with the list. Nothing is listening before the layout is ready, and stopping puts the box back as
+// Obsidian made it.
+// ---------------------------------------------------------------------------------------------------------------
+const OL_VIEW_TYPES = ['outline']; // the panes whose search box gets the look (the box is the same one in the other lists)
+
+class OutlineSearch {
+	constructor(plugin) {
+		this.plugin = plugin;
+		this.isReady = false;
+		this.on = false;
+		this.offs = [];
+		this.items = new Map(); // an Outline view -> { box, input, count, empty, ... }
+	}
+
+	wanted() {
+		return !this.plugin._unloaded && this.isReady; // always on: there is no setting for it
+	}
+
+	ready() {
+		this.isReady = true;
+		this.sync();
+	}
+
+	sync() {
+		if (this.wanted()) this.start();
+		else this.stop();
+	}
+
+	start() {
+		if (this.on) return;
+		this.on = true;
+		const app = this.plugin.app;
+		const ws = app.workspace;
+		const scan = () => this.scan();
+		const wsRefs = [ws.on('layout-change', scan), ws.on('active-leaf-change', scan), ws.on('file-open', () => this.kickAll())];
+		this.offs.push(() => wsRefs.forEach((ref) => ws.offref(ref)));
+		const mc = app.metadataCache;
+		const mcRef = mc.on('changed', () => this.kickAll()); // the headings of the note changed: the count follows
+		this.offs.push(() => mc.offref(mcRef));
+		const add = (type, fn) => {
+			document.addEventListener(type, fn, { capture: true });
+			this.offs.push(() => document.removeEventListener(type, fn, { capture: true }));
+		};
+		const inBox = (t) => (t && t.closest ? t.closest('.nav-header .search-input-container') : null);
+		// A view that is built when its pane is first opened is met here at the latest: the moment its box gets the focus.
+		add('focusin', (e) => {
+			if (inBox(e.target)) this.scan();
+		});
+		add('input', (e) => {
+			const it = this.itemOf(e.target);
+			if (it) this.kick(it, true);
+		});
+		// Obsidian's clear button empties the box without an input event, so a tap on it is followed here, and gives the bar a press.
+		add('click', (e) => {
+			const t = e.target;
+			const btn = t && t.closest ? t.closest('.search-input-clear-button') : null;
+			const it = btn ? this.itemOf(btn) : null;
+			if (!it) return;
+			srPulse(it.box);
+			this.kick(it, true);
+		});
+		// While the box has the focus, touching anything outside it lets go of the focus first (as in the Attachments list), so the
+		// keyboard goes away and the headings can be scrolled or tapped.
+		add('pointerdown', (e) => {
+			const a = document.activeElement;
+			if (!a || a.tagName !== 'INPUT') return;
+			for (const it of this.items.values()) {
+				if (it.input !== a) continue;
+				const t = e.target;
+				if (t && it.box.contains(t)) return;
+				a.blur();
+				return;
+			}
+		});
+		// The keyboard put away with the back gesture: the box lets go of the focus (see srLetGoWithKeyboard).
+		this.offs.push(srLetGoWithKeyboard((el) => !!this.itemOf(el)));
+		this.scan();
+	}
+
+	stop() {
+		if (!this.on) return;
+		this.on = false;
+		for (const off of this.offs.splice(0)) off();
+		for (const it of this.items.values()) this.release(it);
+		this.items.clear();
+	}
+
+	itemOf(target) {
+		const box = target && target.closest ? target.closest('.nm-ol-sr') : null;
+		if (!box) return null;
+		for (const it of this.items.values()) if (it.box === box) return it;
+		return null;
+	}
+
+	// Finds the Outline views that are open and tags the ones not seen yet; forgets the ones that are gone.
+	scan() {
+		if (!this.on) return;
+		const seen = new Set();
+		try {
+			this.plugin.app.workspace.iterateAllLeaves((leaf) => {
+				const v = leaf.view;
+				if (!v || typeof v.getViewType !== 'function' || OL_VIEW_TYPES.indexOf(v.getViewType()) < 0) return;
+				seen.add(v);
+				const cur = this.items.get(v);
+				if (cur && cur.box.isConnected) return;
+				if (cur) {
+					this.release(cur);
+					this.items.delete(v);
+				}
+				const it = this.enhance(v);
+				if (it) this.items.set(v, it);
+			});
+		} catch (e) {
+			/* the layout is not ready to be walked */
+		}
+		for (const [v, it] of Array.from(this.items)) {
+			if (!seen.has(v) || !it.box.isConnected) {
+				this.release(it);
+				this.items.delete(v);
+			}
+		}
+	}
+
+	// Recognises the parts of one Outline search box once: the box, the field in it and Obsidian's clear button.
+	enhance(view) {
+		const root = view.containerEl;
+		const box = root && root.querySelector ? root.querySelector('.nav-header .search-input-container') : null;
+		const input = box ? box.querySelector('input') : null;
+		if (!box || !input) return null; // the pane is not drawn yet; the next scan tries again
+		const clearBtn = box.querySelector('.search-input-clear-button');
+		const count = document.createElement('span');
+		count.className = 'nm-ol-count';
+		count.setAttribute('aria-live', 'polite');
+		if (clearBtn) box.insertBefore(count, clearBtn);
+		else box.appendChild(count);
+		box.classList.add('nm-ol-sr');
+		const ownSwipe = srNoSwipe(box); // a sideways swipe in the box moves the cursor, it does not slide the sidebar
+		const sq = view.searchQuery;
+		const it = {
+			ownSwipe,
+			view,
+			box,
+			input,
+			count,
+			empty: null,
+			emptyQ: '',
+			shown: false, // the box is open (Obsidian hides it with display: none)
+			none: false,
+			risingUntil: 0, // until then, rows that appear in the list rise into place (set when the text changes)
+			pollUntil: 0, // until then, the look is worked out every frame while the filter catches up with the text
+			rowObs: null,
+			hooked: false,
+			leaving: false, // the box is on its way out (see hideAnimated)
+			exitAnims: [],
+			exitT: 0,
+			pinned: null,
+			evalQ: sq && sq.query ? sq.query : '', // the text the list was last worked out for (a text restored with the pane does not make the rows rise)
+			raf: 0,
+			timers: [],
+			obs: null,
+			dead: false,
+		};
+		it.shown = this.isOpen(it);
+		// Opening and closing the box, and its text being cleared by Obsidian (closing the search empties it), arrive as changes to the box.
+		try {
+			it.obs = new MutationObserver(() => this.refresh(it));
+			it.obs.observe(box, { attributes: true, attributeFilter: ['style', 'class'] });
+		} catch (e) {
+			it.obs = null;
+		}
+		// Rows rise as they appear (see onRows).
+		try {
+			it.rowObs = new MutationObserver((recs) => this.onRows(it, recs));
+			it.rowObs.observe(view.contentEl, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'], attributeOldValue: true });
+		} catch (e) {
+			it.rowObs = null;
+		}
+		this.hookToggle(it);
+		this.refreshNow(it, false);
+		return it;
+	}
+
+	release(it) {
+		if (!it || it.dead) return;
+		it.dead = true;
+		try {
+			if (it.raf) cancelAnimationFrame(it.raf);
+			for (const t of it.timers) window.clearTimeout(t);
+			it.timers.length = 0;
+			if (it.obs) it.obs.disconnect();
+			if (it.rowObs) it.rowObs.disconnect();
+			this.cancelExit(it);
+			if (it.hooked) delete it.box.toggle; // back to the element's own toggle
+			it.box.classList.remove('nm-ol-sr', 'nm-ol-none');
+			if (it.ownSwipe) delete it.box.dataset.ignoreSwipe;
+			it.count.remove();
+			if (it.empty) it.empty.remove();
+		} catch (e) {
+			/* the pane is gone */
+		}
+	}
+
+	// ----- opening and closing the box -----------------------------------------------------------------------------------------
+	// Obsidian opens and closes the box with a bare display: none, so it blinks in and out and the headings jump down or up into its
+	// place. Here the box's own toggle is taken over (only on this element): opening glides the box in and the list down; closing
+	// lifts the box away, fading, as the list glides up. The list is moved the way the Find bar moves the note: it is put where it was
+	// the moment the layout changes and then eased to its new place (a transform, so the layout is worked out once, not every frame).
+	hookToggle(it) {
+		const proto = HTMLElement.prototype;
+		if (typeof proto.toggle !== 'function' || typeof proto.hide !== 'function') return;
+		const box = it.box;
+		box.toggle = (on) => {
+			if (!on) {
+				if (!this.on || it.dead || it.leaving || !this.isOpen(it) || prefersReducedMotion() || !box.animate) {
+					this.cancelExit(it);
+					proto.hide.call(box);
+				} else {
+					this.hideAnimated(it);
+				}
+				return;
+			}
+			const wasOpen = this.isOpen(it);
+			const back = it.leaving; // tapped again while it was on its way out: it stays
+			this.cancelExit(it);
+			proto.toggle.call(box, on);
+			if (!wasOpen && this.on && !it.dead) this.showAnimated(it);
+			else if (back) this.glideList(it, -this.heightOf(box) * 0.5, 240);
+		};
+		it.hooked = true;
+	}
+
+	// The room the box takes in the pane: its height and margins.
+	heightOf(box) {
+		const cs = getComputedStyle(box);
+		return box.getBoundingClientRect().height + (parseFloat(cs.marginTop) || 0) + (parseFloat(cs.marginBottom) || 0);
+	}
+
+	// The list is drawn `from` px away from where the layout now puts it, and eased to it.
+	glideList(it, from, ms) {
+		const host = it.view.contentEl;
+		if (!from || !host || !host.animate || prefersReducedMotion()) return;
+		if (it.glide) it.glide.cancel();
+		const a = host.animate([{ translate: '0 ' + from + 'px' }, { translate: '0 0' }], { duration: ms, easing: SR_EASE });
+		it.glide = a;
+		const gone = () => {
+			if (it.glide === a) it.glide = null;
+		};
+		a.onfinish = gone;
+		a.oncancel = gone;
+	}
+
+	showAnimated(it) {
+		if (prefersReducedMotion() || !it.box.animate) return;
+		it.shown = true;
+		const h = this.heightOf(it.box); // measuring here works the new layout out once
+		it.box.animate([{ opacity: 0, translate: '0 -8px' }, { opacity: 1, translate: '0 0' }], { duration: 320, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'backwards' });
+		this.glideList(it, -h, 320);
+	}
+
+	hideAnimated(it) {
+		const box = it.box;
+		it.leaving = true;
+		it.risingUntil = performance.now() + 900; // the headings that come back as the filter is cleared rise as usual
+		it.input.blur(); // the keyboard goes now, with its focus colour
+		const h = this.heightOf(box);
+		// The box leaves the flow where it stands (so the list moves up at once, and is eased from where it was) and goes on fading.
+		it.pinned = { position: box.style.position, top: box.style.top, left: box.style.left, width: box.style.width, margin: box.style.margin };
+		const top = box.offsetTop;
+		const left = box.offsetLeft;
+		const width = box.offsetWidth;
+		box.style.position = 'absolute';
+		box.style.top = top + 'px';
+		box.style.left = left + 'px';
+		box.style.width = width + 'px';
+		box.style.margin = '0';
+		box.style.pointerEvents = 'none';
+		this.glideList(it, h, 300);
+		const move = box.animate([{ translate: '0 0' }, { translate: '0 ' + -h + 'px' }], { duration: 300, easing: SR_EASE, fill: 'forwards' });
+		const fade = box.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 200, easing: 'ease-in', fill: 'forwards' });
+		it.exitAnims = [move, fade];
+		const finish = () => {
+			if (!it.leaving) return;
+			this.cancelExit(it);
+			if (!it.dead) HTMLElement.prototype.hide.call(box);
+		};
+		move.onfinish = finish;
+		// Whatever happens to the animation, the box is closed shortly after, so it can never stay half-open.
+		it.exitT = window.setTimeout(finish, 420);
+	}
+
+	// Ends the leaving: puts the box back where the layout had it (it is hidden or shown by the caller).
+	cancelExit(it) {
+		if (!it.leaving) return;
+		it.leaving = false;
+		window.clearTimeout(it.exitT);
+		for (const a of it.exitAnims) {
+			a.onfinish = null;
+			a.cancel();
+		}
+		it.exitAnims = [];
+		const b = it.box;
+		const pin = it.pinned;
+		it.pinned = null;
+		if (pin) {
+			b.style.position = pin.position;
+			b.style.top = pin.top;
+			b.style.left = pin.left;
+			b.style.width = pin.width;
+			b.style.margin = pin.margin;
+		}
+		b.style.pointerEvents = '';
+	}
+
+	isOpen(it) {
+		const b = it.box;
+		return b.isConnected && b.style.display !== 'none' && !b.classList.contains('is-hidden');
+	}
+
+	kickAll() {
+		for (const it of this.items.values()) this.kick(it, false);
+	}
+
+	// Obsidian filters 150 ms after the last key, and until then the list still shows the text before. So the look is worked out
+	// again now and then every frame until the filter has caught up (so the count, the red line and the message change in the very
+	// frame the list does), and the last time also lets go of a text the filter could not read. `rise`: the person changed the text, so
+	// the rows that appear in the next moments rise into place.
+	kick(it, rise) {
+		const now = performance.now();
+		if (rise) it.risingUntil = now + 900;
+		it.pollUntil = now + 800;
+		this.refresh(it);
+		for (const t of it.timers) window.clearTimeout(t);
+		it.timers = [window.setTimeout(() => this.refreshNow(it, true), 850)];
+	}
+
+	// Several changes can arrive in one burst: they are folded into one look per frame.
+	refresh(it) {
+		if (it.raf || it.dead) return;
+		it.raf = requestAnimationFrame(() => {
+			it.raf = 0;
+			this.refreshNow(it, false);
+		});
+	}
+
+	// How many headings match: counted with the query object the Outline itself filters with (`matchContent` on each heading, as its
+	// own renderSearchMatches does), so the count and the list cannot disagree. Null: it cannot be told.
+	countMatches(view, q) {
+		try {
+			const sq = view.searchQuery;
+			if (!sq || sq.query !== q || typeof sq.matchContent !== 'function') return null;
+			const heads = typeof view.getHeadings === 'function' ? view.getHeadings() : [];
+			let n = 0;
+			for (const h of heads) if (sq.matchContent(h.heading)) n++;
+			return { n, total: heads.length };
+		} catch (e) {
+			return null;
+		}
+	}
+
+	refreshNow(it, giveUp) {
+		if (it.dead) return;
+		const q = it.input.value;
+		const open = this.isOpen(it);
+		// The box glides in each time the search opens.
+		if (open && !it.shown && !it.hooked && !prefersReducedMotion() && it.box.animate) {
+			it.box.animate([{ opacity: 0, translate: '0 -8px' }, { opacity: 1, translate: '0 0' }], { duration: 320, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)', fill: 'backwards' });
+		}
+		if (!it.leaving) it.shown = open;
+		let text = it.count.textContent;
+		let none = it.none;
+		if (!q) {
+			text = '';
+			none = false;
+			it.evalQ = '';
+		} else {
+			const r = this.countMatches(it.view, q);
+			if (r) {
+				text = r.n === 1 ? '1 result' : r.n + ' results';
+				none = r.n === 0 && r.total > 0; // a note without headings says so itself
+				if (!r.total) text = '';
+				it.evalQ = q;
+			} else if (giveUp) {
+				text = ''; // a text the filter could not use (it shows everything): nothing to count
+				none = false;
+			}
+			// else: the filter has not caught up with the text yet, so the last answer stays (and is asked again next frame)
+		}
+		const pending = q ? !this.countMatches(it.view, q) : !!it.view.searchQuery;
+		if (pending && !giveUp && performance.now() < it.pollUntil) this.refresh(it);
+		if (it.count.textContent !== text) it.count.textContent = text;
+		if (none !== it.none) {
+			it.none = none;
+			it.box.classList.toggle('nm-ol-none', none);
+			if (none && open && !prefersReducedMotion() && it.box.animate) {
+				it.box.animate([{ translate: '0' }, { translate: '-4px' }, { translate: '4px' }, { translate: '-2px' }, { translate: '0' }], { duration: 280, easing: 'ease-out' });
+			}
+		}
+		this.syncEmpty(it, none && open, it.evalQ); // the message names the text the list was worked out for, not one still being typed
+	}
+
+	// Rows rise into place the moment they appear (a row drawn in the list, or a filtered-out row shown again), in the very frame they
+	// are drawn, so there is no flash of the finished row before it starts to rise. This is done while the text is being changed and
+	// for a moment after, never while the list is scrolled. Only the opacity of the row and the position of its text are animated,
+	// never the row's own box, because the Outline measures its rows to place them and a row moved or scaled while measured is placed
+	// wrongly. (A single motion, never a loop.)
+	onRows(it, recs) {
+		if (it.dead || performance.now() > it.risingUntil || prefersReducedMotion()) return;
+		const items = new Set();
+		for (const r of recs) {
+			if (r.type === 'childList') {
+				for (const n of r.addedNodes) {
+					if (n.nodeType !== 1) continue;
+					if (n.classList.contains('tree-item')) items.add(n);
+					else if (n.querySelectorAll) n.querySelectorAll('.tree-item').forEach((x) => items.add(x));
+				}
+			} else if (r.type === 'attributes' && r.target.classList && r.target.classList.contains('tree-item')) {
+				const was = /(^|\s)is-filtered-out(\s|$)/.test(r.oldValue || '');
+				if (was && !r.target.classList.contains('is-filtered-out')) items.add(r.target);
+			}
+		}
+		if (!items.size) return;
+		const rows = new Set();
+		for (const item of items) {
+			if (!item.isConnected || item.closest('.is-filtered-out')) continue;
+			item.querySelectorAll(':scope .tree-item-self').forEach((self) => {
+				if (!self.closest('.is-filtered-out')) rows.add(self);
+			});
+		}
+		let i = 0;
+		for (const self of rows) {
+			if (!self.animate) continue;
+			const opts = { duration: 420, delay: Math.min(i++, 10) * 28, easing: SR_EASE, fill: 'backwards' };
+			self.animate([{ opacity: 0 }, { opacity: 1 }], opts);
+			const inner = self.querySelector('.tree-item-inner');
+			if (inner) inner.animate([{ transform: 'translateY(14px) scale(0.985)' }, { transform: 'translateY(0) scale(1)' }], opts);
+		}
+	}
+
+	// Obsidian shows nothing at all when no heading matches. A message takes the place of the empty list.
+	syncEmpty(it, show, q) {
+		if (!show) {
+			if (it.empty) {
+				it.empty.remove();
+				it.empty = null;
+			}
+			return;
+		}
+		const host = it.view.contentEl;
+		if (!it.empty || !it.empty.isConnected) {
+			const empty = host.createDiv({ cls: 'nm-sr-empty nm-ol-empty' });
+			const art = empty.createDiv({ cls: 'nm-sr-empty-art' });
+			const gi = typeof obsidian.getIcon === 'function' ? obsidian.getIcon('search-x') : null;
+			setIcon(art, gi ? 'search-x' : 'search');
+			empty.createDiv({ cls: 'nm-sr-empty-title' });
+			empty.createDiv({ cls: 'nm-sr-empty-hint', text: 'Try a shorter or different word.' });
+			it.empty = empty;
+			it.emptyQ = null;
+			srEmptyIn(empty);
+		}
+		if (it.emptyQ !== q) {
+			it.emptyQ = q;
+			const title = it.empty.querySelector('.nm-sr-empty-title');
+			if (title) title.setText('No headings match \u201c' + q.trim() + '\u201d');
 		}
 	}
 }
@@ -4937,6 +5581,7 @@ class RotationFix {
 // ---------------------------------------------------------------------------------------------------------------
 
 const ATT_VIEW_TYPE = 'my-note-minimap-attachments';
+const ATT_BRIDGE_ID = 'nm-att-explorer-bridge'; // the style that keeps attachments out of sight until the explorer's own filter is on (see syncBridge)
 const ATT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 // "/ attachment(s) enable", "/attachments disable", "/attachment enable": returns 'enable', 'disable' or null.
@@ -4982,9 +5627,21 @@ class AttachmentsFeature {
 		const refresh = debounce(() => {
 			if (this.on) this.updateExplorerHiding();
 		}, 300, true);
+		// The refresh above waits 300 ms after the LAST layout change (and a phone sends many while a side bar opens or a tab changes), so a
+		// Files explorer that had just come into being showed its attachments until then, and they were taken away when it came. An
+		// explorer that is new is now hooked in the same moment it appears; the refresh stays as the safety net.
+		const now = () => {
+			if (this.on) this.hookNew();
+		};
 		p.registerEvent(this.app.vault.on('create', refresh));
 		p.registerEvent(this.app.vault.on('rename', refresh));
-		p.registerEvent(this.app.workspace.on('layout-change', refresh));
+		p.registerEvent(
+			this.app.workspace.on('layout-change', () => {
+				now();
+				refresh();
+			})
+		);
+		p.registerEvent(this.app.workspace.on('active-leaf-change', now));
 	}
 
 	ready() {
@@ -5054,6 +5711,11 @@ class AttachmentsFeature {
 			}
 		}
 		this.hooked.clear();
+		this.removeBridge();
+		if (this.hookFrame) {
+			window.cancelAnimationFrame(this.hookFrame);
+			this.hookFrame = 0;
+		}
 		if (this.ribbon) {
 			try {
 				this.ribbon.remove();
@@ -5102,12 +5764,79 @@ class AttachmentsFeature {
 	// virtual scroller re-measures the rows (hiding them with plain CSS leaves it with stale heights and blank gaps).
 	updateExplorerHiding() {
 		this.ignoredSet = this.ignored();
+		this.syncBridge();
+		const alive = new Set();
 		for (const leaf of this.app.workspace.getLeavesOfType('file-explorer')) {
 			const tree = leaf.view && leaf.view.tree;
-			if (!tree || typeof tree.setSearchFilter !== 'function' || typeof tree.applySearchFilter !== 'function') continue;
+			if (!tree) continue; // a tab that has not been shown yet: there is nothing to hook until it is
+			if (typeof tree.setSearchFilter !== 'function' || typeof tree.applySearchFilter !== 'function') {
+				this.apiOk = false; // this Obsidian's explorer cannot be filtered: the style below would only leave gaps
+				continue;
+			}
+			alive.add(tree);
 			if (!this.hooked.has(tree)) this.hook(tree);
 			tree.applySearchFilter();
 		}
+		// An explorer that was made again leaves its old tree behind: forget it (there is nothing left to put back).
+		for (const tree of Array.from(this.hooked.keys())) if (!alive.has(tree)) this.hooked.delete(tree);
+		if (this.apiOk === false) this.syncBridge();
+	}
+
+	// Hooks an explorer that has just come into being, now. Its view may be a moment behind its tab (the tree is made a little
+	// after the view is put in place), so it is looked for again in the next few frames. Cheap: only trees not hooked yet are touched.
+	hookNew(frame) {
+		if (!this.on) return;
+		let waiting = false;
+		for (const leaf of this.app.workspace.getLeavesOfType('file-explorer')) {
+			const tree = leaf.view && leaf.view.tree;
+			if (!tree) {
+				waiting = true;
+				continue;
+			}
+			if (typeof tree.setSearchFilter !== 'function' || typeof tree.applySearchFilter !== 'function') continue;
+			if (!this.hooked.has(tree)) this.hook(tree);
+		}
+		// Something is not there yet: look again in the next frame, five times at most (a tab that is never shown never gets a tree).
+		if (waiting && !this.hookFrame && (frame || 0) < 5) {
+			this.hookFrame = window.requestAnimationFrame(() => {
+				this.hookFrame = 0;
+				this.hookNew((frame || 0) + 1);
+			});
+		}
+	}
+
+	// The explorer's filter only comes into force when it is hooked, and a new explorer draws its rows before that. Until then (and
+	// from then on, because it changes nothing) the rows of attachments are kept out of sight by a style: every row of a file that is
+	// not a note carries the tag with its extension, which is what the style looks for, apart from the types left visible in Files.
+	// The filter still does the real work (the scroller measures the rows again when it takes them out); the style only covers the
+	// moment before it, so nothing is seen coming and going.
+	bridgeCss() {
+		const skip = Array.from(this.ignoredSet)
+			.filter((e) => /^[a-z0-9_-]+$/.test(e))
+			.map((e) => ':not([data-path$=".' + e + '" i])')
+			.join('');
+		return '.workspace-leaf-content[data-type="file-explorer"] .nav-file:has(> .nav-file-title' + skip + ' > .nav-file-tag:not(:empty)) { display: none !important; }';
+	}
+
+	syncBridge() {
+		const want = this.on && !!this.s.attHideInExplorer && this.apiOk !== false;
+		let el = document.getElementById(ATT_BRIDGE_ID);
+		if (!want) {
+			if (el) el.remove();
+			return;
+		}
+		if (!el) {
+			el = document.createElement('style');
+			el.id = ATT_BRIDGE_ID;
+			document.head.appendChild(el);
+		}
+		const css = this.bridgeCss();
+		if (el.textContent !== css) el.textContent = css;
+	}
+
+	removeBridge() {
+		const el = document.getElementById(ATT_BRIDGE_ID);
+		if (el) el.remove();
 	}
 
 	hook(tree) {
@@ -5217,6 +5946,7 @@ class AttachmentsView extends ItemView {
 		// clear button, the accent outline with a faint glow on focus, matches marked, and the rows rising into place.
 		const header = root.createDiv({ cls: 'nm-att-header' });
 		const bar = header.createDiv({ cls: 'nm-sr nm-att-sr' });
+		srNoSwipe(bar); // a sideways swipe here moves the cursor, it does not slide the sidebar
 		const field = bar.createDiv({ cls: 'nm-sr-field' });
 		setIcon(field.createSpan({ cls: 'nm-sr-icon' }), 'search');
 		const input = field.createEl('input', {
@@ -5266,6 +5996,9 @@ class AttachmentsView extends ItemView {
 			input.blur();
 		};
 		this.registerDomEvent(document, 'pointerdown', away, true);
+		// The keyboard put away with the back gesture: the box lets go of the focus (see srLetGoWithKeyboard).
+		const offKb = srLetGoWithKeyboard((el) => el === input);
+		this.register(offKb);
 		// Another tab coming forward, or the sidebar closing, also puts the keyboard away.
 		this.registerEvent(this.app.workspace.on('active-leaf-change', (leaf) => {
 			if (leaf !== this.leaf && document.activeElement === input) input.blur();
@@ -5365,7 +6098,7 @@ class AttachmentsView extends ItemView {
 		const path = b.folder.path;
 		const open = !!this.query || f.expanded.has(path); // filtering opens everything
 		const wrap = parent.createDiv({ cls: 'nm-att-folder' + (open ? ' is-expanded' : '') });
-		const row = wrap.createDiv({ cls: 'nm-att-row nm-att-folder-row' });
+		const row = wrap.createDiv({ cls: 'nm-att-row nm-att-folder-row is-clickable' });
 		setIcon(row.createSpan({ cls: 'nm-att-chevron' }), 'chevron-right');
 		row.createSpan({ cls: 'nm-att-name', text: b.folder.name });
 		row.createSpan({ cls: 'nm-att-count', text: String(b.count) });
@@ -5396,7 +6129,7 @@ class AttachmentsView extends ItemView {
 	}
 
 	renderFile(parent, file) {
-		const row = parent.createDiv({ cls: 'nm-att-row nm-att-file-row' });
+		const row = parent.createDiv({ cls: 'nm-att-row nm-att-file-row is-clickable' });
 		row.createSpan({ cls: 'nm-att-chevron' }); // spacer so names line up with folder names
 		const nameEl = row.createSpan({ cls: 'nm-att-name', text: file.basename });
 		markWords(nameEl, this.words);
@@ -5606,6 +6339,11 @@ class NoteMinimapPlugin extends Plugin {
 		// The Find bar's look (the search bars' animations on Obsidian's own bar).
 		this.findStyle = new FindStyle(this);
 		this.app.workspace.onLayoutReady(() => this.findStyle.ready());
+		// The Outline's search box: the same animations and look, without the pill.
+		this.outlineSearch = new OutlineSearch(this);
+		this.app.workspace.onLayoutReady(() => this.outlineSearch.ready());
+		// The Files explorer's highlighted rows inside a folder leave room for the folder's line (the rules are in the style sheet).
+		document.body.classList.add('nm-explorer-line');
 
 		// Tab arrows: the bottom bar's arrows switch tabs. Nothing is listening while the setting is off (it is off by default).
 		this.tabArrows = new TabArrows(this);
@@ -6108,6 +6846,8 @@ class NoteMinimapPlugin extends Plugin {
 		if (this.tabArrows) this.tabArrows.stop();
 		if (this.searchFind) this.searchFind.stop();
 		if (this.findStyle) this.findStyle.stop();
+		if (this.outlineSearch) this.outlineSearch.stop();
+		document.body.classList.remove('nm-explorer-line');
 		if (this.noteZoom) this.noteZoom.stop();
 		if (this.rotationFix) this.rotationFix.stop();
 		this.applyNativeScrollbar();
@@ -7239,6 +7979,7 @@ class NoteMinimapPlugin extends Plugin {
 		if (this.tabArrows) this.tabArrows.sync();
 		if (this.searchFind) this.searchFind.sync();
 		if (this.findStyle) this.findStyle.sync();
+		if (this.outlineSearch) this.outlineSearch.sync();
 		if (this.noteZoom) this.noteZoom.sync();
 		if (this.rotationFix) this.rotationFix.sync();
 		if (this.guard) this.guard.syncSoon(); // Full Screen Guard: start or stop at once, apply a changed value after a pause (nothing while it is off)
@@ -8631,6 +9372,7 @@ class NoteMinimapPlugin extends Plugin {
 			// Left over from a minimap drag; the scrollbar never uses the dimming overlays.
 			st.el.style.removeProperty('--nm-fade-top');
 			st.el.style.removeProperty('--nm-fade-bot');
+			st.el.style.removeProperty('--nm-band'); // only the minimap's window uses it
 		} else {
 			st.vpEl.style.removeProperty('transform');
 			st.vpEl.style.removeProperty('top');
@@ -8658,6 +9400,9 @@ class NoteMinimapPlugin extends Plugin {
 					: 'min(calc(' + free + ' * ' + s.height / 100 + '), calc(100% - ' + topCss + ' - ' + mBottom + 'px))'
 			);
 			this.applyPaletteVars(st);
+			// The window over the part of the note you see (its fill, rim and glow) is the colour of the page bubble, not the theme's text
+			// accent, which is a different colour in many themes.
+			st.el.style.setProperty('--nm-band', this.accentOf(st));
 		}
 
 		st.el.toggleClass('nm-sized', !sb && !(s.top <= 0 && s.height >= 100));
@@ -9454,7 +10199,7 @@ class NoteMinimapPlugin extends Plugin {
 		e.setProperty('--nm-page-from', (right ? 1 : -1) * 30 + 'px'); // it starts at the bar and grows out of it
 		e.setProperty('--nm-page-origin', right ? 'right center' : 'left center');
 		e.setProperty('--nm-page-idle-op', st.el.style.getPropertyValue('--nm-thumb-opacity') || '0.75');
-		const bg = st.el.style.getPropertyValue('--nm-thumb-color') || 'var(--interactive-accent)';
+		const bg = this.accentOf(st);
 		let fg = 'var(--text-on-accent)';
 		if (/^#[0-9a-f]{6}$/i.test(bg)) {
 			const n = parseInt(bg.slice(1), 16);
@@ -9478,6 +10223,12 @@ class NoteMinimapPlugin extends Plugin {
 		st.pageOn = true;
 		this.unfoldGroove(st);
 		this.pageArm(st, NM_QUIET);
+	}
+
+	// The colour of the page bubble: the thumb colour when there is one, otherwise the theme's interactive accent. The minimap's window
+	// (its fill, rim and glow) is set to the same colour from here (see applyStyle), so the two always agree.
+	accentOf(st) {
+		return st.el.style.getPropertyValue('--nm-thumb-color') || 'var(--interactive-accent)';
 	}
 
 	// Checks that the note has stopped, then hides the circle. Stays while a finger is on the bar or an arrow is held.
@@ -10889,15 +11640,24 @@ class MinimapSettingTab extends PluginSettingTab {
 	glideBelowBar(bar, shift) {
 		const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 		if (reduced || !bar || !bar.animate) return;
+		// The separate `translate` property is used where the web view has it: it runs on the graphics chip without being added to the
+		// rows' own transform (an animation "added" onto another one is worked out by the page's script on every frame in most web
+		// views), and it needs no `composite` at all. Older web views fall back to the added transform.
+		const own = !!(window.CSS && CSS.supports && CSS.supports('translate', '0 0'));
+		const vh = window.innerHeight || 800;
+		let n = 0;
 		for (let el = bar.nextElementSibling; el; el = el.nextElementSibling) {
-			// Only what is on screen: a row that is hidden has nothing to slide.
-			if (!el.animate || !el.getClientRects().length) continue;
+			if (!el.animate) continue;
+			// Only what is on screen: a row that is hidden, or far below the fold, has nothing to slide (every animated row is a graphics
+			// layer of its own, and the page has a hundred of them).
+			const r = el.getBoundingClientRect();
+			if (!r.width && !r.height) continue;
+			if (r.top > vh + 60) break; // the rows are in order down the page: nothing further down is seen either
+			if (r.bottom < -60) continue;
 			try {
-				el.animate([{ transform: 'translateY(' + shift + 'px)' }, { transform: 'translateY(0)' }], {
-					duration: 420,
-					easing: SR_EASE,
-					composite: 'add',
-				});
+				if (own) el.animate([{ translate: '0 ' + shift + 'px' }, { translate: '0 0' }], { duration: 420, easing: SR_EASE });
+				else el.animate([{ transform: 'translateY(' + shift + 'px)' }, { transform: 'translateY(0)' }], { duration: 420, easing: SR_EASE, composite: 'add' });
+				if (++n >= 40) break;
 			} catch (err) {
 				/* an older web view without this option: the list simply does not glide */
 			}
@@ -12657,6 +13417,7 @@ NoteMinimapPlugin.PageBookmarks = PageBookmarks;
 NoteMinimapPlugin.TabArrows = TabArrows;
 NoteMinimapPlugin.SearchFind = SearchFind;
 NoteMinimapPlugin.FindStyle = FindStyle;
+NoteMinimapPlugin.OutlineSearch = OutlineSearch;
 NoteMinimapPlugin.NoteZoom = NoteZoom;
 module.exports = NoteMinimapPlugin;
 

@@ -161,8 +161,8 @@
 	left: 0;
 	right: 0;
 	top: 0;
-	border: 1px solid var(--text-accent);
-	background: var(--text-accent);
+	border: 1px solid var(--nm-band, var(--text-accent));
+	background: var(--nm-band, var(--text-accent));
 	opacity: 0.25;
 	border-radius: 2px;
 	pointer-events: none;
@@ -220,7 +220,7 @@
 
 .note-minimap:not(.nm-scrollbar)::after {
 	opacity: 0;
-	box-shadow: inset 0 0 0 1px var(--text-accent), 0 10px 16px rgba(0, 0, 0, 0.4), 0 0 var(--nm-reach) color-mix(in srgb, var(--text-accent) 24%, transparent);
+	box-shadow: inset 0 0 0 1px var(--nm-band, var(--text-accent)), 0 10px 16px rgba(0, 0, 0, 0.4), 0 0 var(--nm-reach) color-mix(in srgb, var(--nm-band, var(--text-accent)) 24%, transparent);
 	transition: opacity 0.6s var(--nm-e-soft);
 }
 
@@ -276,8 +276,8 @@
 	.note-minimap:not(.nm-scrollbar) .note-minimap-viewport {
 		opacity: 1;
 		border-radius: 10px;
-		background: color-mix(in srgb, var(--text-accent) 16%, transparent);
-		border: 1px solid color-mix(in srgb, var(--text-accent) 55%, transparent);
+		background: color-mix(in srgb, var(--nm-band, var(--text-accent)) 16%, transparent);
+		border: 1px solid color-mix(in srgb, var(--nm-band, var(--text-accent)) 55%, transparent);
 		box-shadow: 0 0 0 1px color-mix(in srgb, var(--background-primary) 55%, transparent);
 		z-index: 3;
 		transition: background 0.5s var(--nm-e-soft), border-color 0.5s var(--nm-e-soft), scale 0.45s var(--nm-e-out);
@@ -291,7 +291,7 @@
 		pointer-events: none;
 	}
 	.note-minimap:not(.nm-scrollbar) .note-minimap-viewport::before {
-		box-shadow: 0 0 18px color-mix(in srgb, var(--text-accent) 32%, transparent);
+		box-shadow: 0 0 18px color-mix(in srgb, var(--nm-band, var(--text-accent)) 32%, transparent);
 		opacity: 0.6;
 		transition: opacity 0.6s var(--nm-e-soft);
 	}
@@ -299,16 +299,16 @@
 		/* Both sides get the same reach, so the glow is even all the way round. */
 		box-shadow:
 			inset 0 0 0 1px rgba(255, 255, 255, 0.28),
-			0 0 0 1px var(--text-accent),
+			0 0 0 1px var(--nm-band, var(--text-accent)),
 			0 0 0 3px color-mix(in srgb, var(--background-primary) 70%, transparent),
-			0 0 0 4px color-mix(in srgb, var(--text-accent) 45%, transparent),
-			0 0 var(--nm-reach) 2px color-mix(in srgb, var(--text-accent) 60%, transparent);
+			0 0 0 4px color-mix(in srgb, var(--nm-band, var(--text-accent)) 45%, transparent),
+			0 0 var(--nm-reach) 2px color-mix(in srgb, var(--nm-band, var(--text-accent)) 60%, transparent);
 		opacity: 0;
 		transition: opacity 0.4s var(--nm-e-soft);
 	}
 	.note-minimap:not(.nm-scrollbar).nm-awake .note-minimap-viewport {
-		background: color-mix(in srgb, var(--text-accent) 24%, transparent);
-		border-color: color-mix(in srgb, var(--text-accent) 80%, transparent);
+		background: color-mix(in srgb, var(--nm-band, var(--text-accent)) 24%, transparent);
+		border-color: color-mix(in srgb, var(--nm-band, var(--text-accent)) 80%, transparent);
 	}
 	.note-minimap:not(.nm-scrollbar).nm-awake .note-minimap-viewport::before {
 		opacity: 1;
@@ -318,8 +318,8 @@
 	   rim and a wide glow, and everything outside it is dimmed. */
 	.note-minimap:not(.nm-scrollbar).note-minimap-dragging .note-minimap-viewport {
 		scale: 1.08 1;
-		background: color-mix(in srgb, var(--text-accent) 38%, transparent);
-		border-color: var(--text-accent);
+		background: color-mix(in srgb, var(--nm-band, var(--text-accent)) 38%, transparent);
+		border-color: var(--nm-band, var(--text-accent));
 		transition-duration: 0.3s;
 	}
 	.note-minimap:not(.nm-scrollbar).note-minimap-dragging .note-minimap-viewport::after {
@@ -2409,7 +2409,8 @@ body.nm-rgf-reveal .mobile-toolbar {
 	flex: 1 1 auto;
 	min-height: 0;
 	overflow-y: auto;
-	padding: 4px 8px 48px;
+	/* 12 px at the sides, as in the Files list, so the highlights of both lists start and end in the same places. */
+	padding: 4px 12px 48px;
 }
 .nm-att-view .nm-sr-empty {
 	padding: 28px 12px 16px;
@@ -2424,18 +2425,41 @@ body.nm-rgf-reveal .mobile-toolbar {
 	align-items: center;
 	gap: 6px;
 	min-height: 28px;
-	padding: 0 8px;
-	border-radius: var(--radius-s);
+	/* A pill needs more room at its right end than a box: 12 px, as the rows of the Files list have. On the left the chevron sits where
+	   the chevron of the Files list does (4 px in, and the tree has 12 px of its own). */
+	padding: 0 12px 0 4px;
+	/* The same corner as the rows of the Files explorer (a pill on a phone), so a highlighted row looks the same in both lists. */
+	border-radius: var(--nav-item-radius, var(--radius-s));
+	corner-shape: var(--corner-shape);
 	cursor: pointer;
 	color: var(--nav-item-color, var(--text-muted));
 }
-.nm-att-row:hover {
+/* The states are the ones of Obsidian's own rows. A finger leaves no hover behind (so a row tapped to open a folder does not stay lit
+   afterwards): hover is only for a real pointer, and a touch is shown by the class Obsidian puts on every .is-clickable thing while a
+   finger is on it. The row that is open comes last, so it stays itself under a finger or a pointer. */
+@media (hover: hover) {
+	body:not(.is-grabbing) .nm-att-row:hover {
+		background: var(--nav-item-background-hover, var(--background-modifier-hover));
+		color: var(--nav-item-color-hover, var(--text-normal));
+		font-weight: var(--nav-item-weight-hover, inherit);
+	}
+}
+.nm-att-row.mobile-tap {
 	background: var(--nav-item-background-hover, var(--background-modifier-hover));
 	color: var(--nav-item-color-hover, var(--text-normal));
+	font-weight: var(--nav-item-weight-hover, inherit);
 }
 .nm-att-row.is-active {
 	background: var(--nav-item-background-active, var(--background-modifier-hover));
 	color: var(--nav-item-color-active, var(--text-normal));
+	font-weight: var(--nav-item-weight-active, inherit);
+}
+@media (hover: hover) {
+	body:not(.is-grabbing) .nm-att-row.is-active:hover {
+		background: var(--nav-item-background-active, var(--background-modifier-hover));
+		color: var(--nav-item-color-active, var(--text-normal));
+		font-weight: var(--nav-item-weight-active, inherit);
+	}
 }
 
 .nm-att-chevron {
@@ -2458,7 +2482,9 @@ body.nm-rgf-reveal .mobile-toolbar {
 	display: none;
 }
 .nm-att-children {
-	margin-inline-start: 15px;
+	/* The line is where the Files list has it (12 px in), and a highlight starts 4 px after it, not on it. */
+	margin-inline-start: 12px;
+	padding-inline-start: 4px;
 	border-inline-start: 1px solid var(--background-modifier-border);
 }
 
@@ -2488,6 +2514,41 @@ body.is-mobile .nm-att-row {
 	min-height: 40px;
 	font-size: var(--font-ui-medium);
 }
+
+/* ---- Lists: the highlight of a row inside a folder (or under a heading) leaves room for the line beside it ----
+   Obsidian pulls every row that sits inside another one, in every list it draws with its scroller (Files, Outline, Bookmarks, Tags ...),
+   back to the left edge of the list: an inline margin of minus one level per parent, `!important`, with the same amount of padding to keep
+   the text where it is, so that the highlight is as wide as the list. That puts the highlight over the vertical lines of the parents.
+   A style sheet cannot undo an inline !important, so the row is cut back instead: only what is inside the row's own place is shown (one
+   level is the margin, the line and the padding of a list of children, the same three values Obsidian lays them out with; a line is never
+   drawn thinner than 1 px, whatever its variable says, so that is the least it is given), with the corner the list has. The rows to cut
+   are the ones Obsidian pulled back (the marked inline margin), and how many levels it pulled them is the number of lists of children
+   they are inside, which the longest matching selector says. The list of Files starts without a level of its own and the Outline with
+   one; the number of levels is what is counted, so both come out right. */
+.nm-explorer-line {
+	--nm-level: calc(
+		var(--nav-item-children-margin-start, var(--nav-item-children-margin-left, 12px)) + max(1px, var(--nav-indentation-guide-width, 1px)) +
+			var(--nav-item-children-padding-start, var(--nav-item-children-padding-left, 4px))
+	);
+}
+.nm-explorer-line .tree-item-children .tree-item-self[style*="margin-inline-start: -"]:not(.is-being-renamed):not(.has-active-menu):not(.has-focus) {
+	clip-path: inset(0 0 0 calc(var(--nm-depth, 1) * var(--nm-level)) round var(--nav-item-radius, 999px));
+}
+.mod-rtl .nm-explorer-line .tree-item-children .tree-item-self[style*="margin-inline-start: -"]:not(.is-being-renamed):not(.has-active-menu):not(.has-focus) {
+	clip-path: inset(0 calc(var(--nm-depth, 1) * var(--nm-level)) 0 0 round var(--nav-item-radius, 999px));
+}
+.nm-explorer-line .tree-item-children .tree-item-self[style*="margin-inline-start: -"] { --nm-depth: 1; }
+.nm-explorer-line .tree-item-children .tree-item-children .tree-item-self[style*="margin-inline-start: -"] { --nm-depth: 2; }
+.nm-explorer-line .tree-item-children .tree-item-children .tree-item-children .tree-item-self[style*="margin-inline-start: -"] { --nm-depth: 3; }
+.nm-explorer-line .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-self[style*="margin-inline-start: -"] { --nm-depth: 4; }
+.nm-explorer-line .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-self[style*="margin-inline-start: -"] { --nm-depth: 5; }
+.nm-explorer-line .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-self[style*="margin-inline-start: -"] { --nm-depth: 6; }
+.nm-explorer-line .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-self[style*="margin-inline-start: -"] { --nm-depth: 7; }
+.nm-explorer-line .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-self[style*="margin-inline-start: -"] { --nm-depth: 8; }
+.nm-explorer-line .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-self[style*="margin-inline-start: -"] { --nm-depth: 9; }
+.nm-explorer-line .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-self[style*="margin-inline-start: -"] { --nm-depth: 10; }
+.nm-explorer-line .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-self[style*="margin-inline-start: -"] { --nm-depth: 11; }
+.nm-explorer-line .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-children .tree-item-self[style*="margin-inline-start: -"] { --nm-depth: 12; }
 
 /* ---- Find bar: the look and motion of the search bars (see FindStyle) ----------------------------------------------------
    Obsidian's own bar, so only its parts are styled, and in the way Obsidian builds it: the field is a wrapper (same shape as the
@@ -2806,6 +2867,188 @@ body.nm-find-bars-up.is-mobile .document-search-container {
 	}
 }
 
+/* ---- Outline: the search box has the look and motion of the other search bars, without the pill (see OutlineSearch) -----------
+   Obsidian's own box (the same one the Files, Tags and Bookmarks lists use): a field with an icon drawn from --search-icon-color
+   (the :before) and a clear button after it. Here it is only the icon, the field, and one line under them. The line is the box's
+   ::after: soft at rest, the accent colour with a faint glow while the box has the focus, red when no heading matches. The count
+   and the clear button sit at the end in a row (a flex box, as Obsidian's own Bases search row does), so nothing is placed by
+   guessing widths. Everything is one-shot, never a loop. The extra .nav-header in each selector keeps this ahead of the
+   rules the phone drawer gives the box. */
+.nav-header .search-input-container.nm-ol-sr:not([style*="display: none"]) {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-height: var(--input-height, 40px);
+	border: 0;
+	border-radius: 0;
+	background: transparent;
+	box-shadow: none;
+	transition: transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.nav-header .search-input-container.nm-ol-sr:focus-within {
+	transform: translateY(-1px);
+}
+
+/* The icon: it takes the accent colour with a small swell when the box has the focus (red when nothing matches). */
+.nav-header .search-input-container.nm-ol-sr:before {
+	transition: background-color 160ms ease, transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.nav-header .search-input-container.nm-ol-sr:focus-within {
+	--search-icon-color: var(--interactive-accent);
+}
+
+.nav-header .search-input-container.nm-ol-sr:focus-within:before {
+	transform: scale(1.08);
+}
+
+/* The line under the field. */
+.nav-header .search-input-container.nm-ol-sr:after {
+	content: "";
+	position: absolute;
+	inset-inline: 0;
+	bottom: 0;
+	height: max(1px, var(--border-width, 1px));
+	background-color: var(--background-modifier-border);
+	pointer-events: none;
+	transition: background-color 220ms ease, box-shadow 320ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.nav-header .search-input-container.nm-ol-sr:focus-within:after {
+	background-color: var(--interactive-accent);
+}
+
+@supports (color: color-mix(in srgb, red 50%, transparent)) {
+	.nav-header .search-input-container.nm-ol-sr:focus-within:after {
+		box-shadow: 0 2px 6px -2px color-mix(in srgb, var(--interactive-accent) 55%, transparent);
+	}
+}
+
+/* The field itself has nothing around it. */
+.nav-header .search-input-container.nm-ol-sr input,
+.nav-header .search-input-container.nm-ol-sr input:focus,
+.nav-header .search-input-container.nm-ol-sr input:focus-visible,
+.nav-header .search-input-container.nm-ol-sr input:hover {
+	flex: 1 1 auto;
+	min-width: 0;
+	width: auto;
+	height: var(--input-height, 40px);
+	border: 0;
+	border-radius: 0;
+	background: transparent;
+	box-shadow: none;
+	outline: none;
+	font-size: var(--font-ui-medium);
+}
+
+.nav-header .search-input-container.nm-ol-sr input:not(:placeholder-shown) {
+	padding-inline-end: 0; /* Obsidian leaves room for its clear button over the field; here the button has a place of its own */
+}
+
+/* The count: fades in beside the clear button once there is text. */
+.nm-ol-count {
+	flex: 0 0 auto;
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+	opacity: 0;
+	transform: translateX(6px);
+	transition: opacity 180ms ease, transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1), color 160ms ease;
+}
+
+.nav-header .search-input-container.nm-ol-sr input:not(:placeholder-shown) ~ .nm-ol-count {
+	opacity: 1;
+	transform: none;
+}
+
+/* The clear button: the same round button as the other search bars. Obsidian takes it away (display: none) while the box is empty;
+   here it stays and turns away instead, and turns in again with the text. */
+.nav-header .search-input-container.nm-ol-sr .search-input-clear-button {
+	position: static;
+	display: flex;
+	flex: 0 0 auto;
+	align-items: center;
+	justify-content: center;
+	width: 34px;
+	height: 34px;
+	margin: 0 2px 0 0;
+	padding: 0;
+	border-radius: 50%;
+	background: var(--background-modifier-hover);
+	color: var(--text-muted);
+	opacity: 0;
+	transform: scale(0.5) rotate(-90deg);
+	pointer-events: none;
+	transition: opacity 160ms ease, transform 240ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 120ms ease, color 120ms ease;
+}
+
+.nav-header .search-input-container.nm-ol-sr input:not(:placeholder-shown) ~ .search-input-clear-button {
+	opacity: 1;
+	transform: none;
+	pointer-events: auto;
+}
+
+.nav-header .search-input-container.nm-ol-sr input:not(:placeholder-shown) ~ .search-input-clear-button:hover,
+.nav-header .search-input-container.nm-ol-sr input:not(:placeholder-shown) ~ .search-input-clear-button:active {
+	background: var(--background-modifier-active-hover);
+	color: var(--text-normal);
+}
+
+/* Nothing matches: the icon, the line and the count turn red (and the box gives a small nudge, see the script). Red stays while the
+   box has no focus, because the list stays empty. */
+.nav-header .search-input-container.nm-ol-sr.nm-ol-none,
+.nav-header .search-input-container.nm-ol-sr.nm-ol-none:focus-within {
+	--search-icon-color: var(--text-error);
+}
+
+.nav-header .search-input-container.nm-ol-sr.nm-ol-none:after,
+.nav-header .search-input-container.nm-ol-sr.nm-ol-none:focus-within:after {
+	background-color: var(--text-error);
+}
+
+@supports (color: color-mix(in srgb, red 50%, transparent)) {
+	.nav-header .search-input-container.nm-ol-sr.nm-ol-none:focus-within:after {
+		box-shadow: 0 2px 6px -2px color-mix(in srgb, var(--text-error) 55%, transparent);
+	}
+}
+
+.nav-header .search-input-container.nm-ol-sr.nm-ol-none .nm-ol-count {
+	color: var(--text-error);
+}
+
+/* The matched words in the headings: the same marking as the other searches (soft accent fill with a line under it; the fill is drawn
+   outward with a shadow, so the letters do not move apart). */
+.workspace-leaf-content[data-type="outline"] .tree-item-inner .suggestion-highlight {
+	padding: 0;
+	border-radius: 3px;
+	background-color: rgba(255, 196, 0, 0.4);
+	box-shadow: 0 0 0 2px rgba(255, 196, 0, 0.4), inset 0 -2px 0 rgba(255, 196, 0, 0.9);
+	color: inherit;
+}
+
+@supports (color: color-mix(in srgb, red 50%, transparent)) {
+	.workspace-leaf-content[data-type="outline"] .tree-item-inner .suggestion-highlight {
+		background-color: color-mix(in srgb, var(--interactive-accent) 38%, transparent);
+		box-shadow: 0 0 0 2px color-mix(in srgb, var(--interactive-accent) 38%, transparent), inset 0 -2px 0 var(--interactive-accent);
+	}
+}
+
+.nm-ol-empty {
+	padding: 28px 12px 16px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.nav-header .search-input-container.nm-ol-sr,
+	.nav-header .search-input-container.nm-ol-sr:before,
+	.nav-header .search-input-container.nm-ol-sr:after,
+	.nm-ol-count,
+	.nav-header .search-input-container.nm-ol-sr .search-input-clear-button {
+		transition: none;
+	}
+}
+
 /* ---- Rounded scrollbars everywhere in Obsidian ---- */
 /* Obsidian's Android style sets the scrollbar radius to 0, so every list, modal and settings page shows a square-ended grey bar
    at its edge. One variable controls every one of them (the file list, the settings pages, menus, modals), so setting it here
@@ -2819,4 +3062,18 @@ body.is-android {
    the note that is gone. They wait (the count is held back by nm-find-hold at the same time). */
 .document-search-container.nm-find-loading .document-search-buttons {
 	pointer-events: none;
+}
+
+/* Closing Find (see FindStyle.leave): the match marks fade out with the bar's field and buttons, in the same time, instead of being
+   gone in the moment Find closes. (The browser's own marks for the blocks that scroll sideways cannot fade: they go with Find.) */
+.nm-find-leaving .search-highlight {
+	opacity: 0;
+	transition: opacity 170ms ease-in;
+}
+
+.nm-find-leaving .cm-highlight.obsidian-search-match-highlight {
+	background-color: transparent !important;
+	outline-color: transparent !important;
+	animation: none !important;
+	transition: background-color 170ms ease-in, outline-color 170ms ease-in;
 }

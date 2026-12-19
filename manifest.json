@@ -1,7 +1,7 @@
 {
 	"id": "my-note-minimap",
 	"name": "My Note Minimap",
-	"version": "9.6.3",
+	"version": "9.7.4",
 	"minAppVersion": "1.8.0",
 	"description": "Adds a smooth scrollbar or a colour-coded minimap beside each note, with a page bubble, page bookmarks and a polished Find bar.",
 	"author": "Khalid",
