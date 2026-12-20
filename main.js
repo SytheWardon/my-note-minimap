@@ -28,7 +28,7 @@ const UPDATE_EVERY_MS = 24 * 60 * 60 * 1000; // the automatic check runs at most
 // The version of this code. It travels inside main.js, so it is always the version that is actually running (Obsidian
 // only reads manifest.json at start-up, and reading it from disk ourselves caused a hitch). Keep it equal to the
 // version in manifest.json; the release workflow refuses to publish if they differ.
-const PLUGIN_VERSION = '10.2.3';
+const PLUGIN_VERSION = '10.2.6';
 
 // 1 if version a is newer than b, -1 if older, 0 if the same ("1.2.3" style, a leading "v" is ignored).
 function cmpVer(a, b) {
@@ -3687,7 +3687,18 @@ class OutlineSearch {
 		if (!this.landed(it)) return;
 		if (it.needTop) this.toTop(it); // the filter has just changed the rows: the first match goes on top, in this very frame
 		if (it.evalQ !== it.input.value) this.refreshNow(it, false); // and the count, the red line and the message change in this frame too
-		if (performance.now() > it.risingUntil || prefersReducedMotion()) return;
+		if (performance.now() > it.risingUntil) return;
+		// Each landing (a new text the filter has been applied for) settles every row that is on screen, once. Rows that stayed in the list
+		// while others left it (a letter added) are not new nodes and no class changes on them, but they move: without this they snapped
+		// into place in one frame, while a letter taken away (rows coming back) was animated.
+		const q = it.input.value;
+		const first = it.settledFor !== q;
+		if (first) {
+			it.settledFor = q;
+			it.doneRows = new WeakSet();
+			this.layoutNow(it); // whatever the motion setting: the rows are all drawn in this frame
+		}
+		if (prefersReducedMotion()) return;
 		const items = new Set();
 		for (const r of recs) {
 			if (r.type === 'childList') {
@@ -3701,7 +3712,6 @@ class OutlineSearch {
 				if (was && !r.target.classList.contains('is-filtered-out')) items.add(r.target);
 			}
 		}
-		if (!items.size) return;
 		const rows = new Set();
 		for (const item of items) {
 			if (!item.isConnected || item.closest('.is-filtered-out')) continue;
@@ -3709,14 +3719,49 @@ class OutlineSearch {
 				if (!self.closest('.is-filtered-out')) rows.add(self);
 			});
 		}
-		let i = 0;
+		if (first) for (const self of this.rowsOnScreen(it)) rows.add(self);
+		if (!rows.size) return;
+		// Every row is on screen from the very first frame, none waits its turn (a row that is still invisible leaves a blank where the
+		// list was), and none is much dimmer than the list it replaces (a dip in brightness reads as a pulse). So they only move: a few
+		// pixels up into place, from a little under full strength, all together.
+		const done = it.doneRows || (it.doneRows = new WeakSet());
+		const opts = { duration: 240, easing: SR_EASE, fill: 'backwards' };
 		for (const self of rows) {
-			if (!self.animate) continue;
-			const opts = { duration: 420, delay: Math.min(i++, 8) * 18, easing: SR_EASE, fill: 'backwards' };
-			self.animate([{ opacity: 0 }, { opacity: 1 }], opts);
+			if (!self.animate || done.has(self)) continue;
+			done.add(self);
+			self.animate([{ opacity: 0.85 }, { opacity: 1 }], opts);
 			const inner = self.querySelector('.tree-item-inner');
-			if (inner) inner.animate([{ transform: 'translateY(14px) scale(0.985)' }, { transform: 'translateY(0) scale(1)' }], opts);
+			if (inner) inner.animate([{ transform: 'translateY(8px) scale(0.99)' }, { transform: 'translateY(0) scale(1)' }], opts);
 		}
+	}
+
+	// Obsidian lays its list out 50 ms after the filter changes (its infinite scroll waits that long before it draws the rows), and
+	// until then only the rows it had drawn before are there, so the rest of the list was a blank for a few frames. It is asked for
+	// now: the same work, done in the frame the filter lands, before it is painted. If the list cannot be reached, Obsidian does it
+	// itself a moment later, as it always did.
+	layoutNow(it) {
+		const inf = it.view && it.view.tree && it.view.tree.infinityScroll;
+		if (!inf || typeof inf.compute !== 'function') return;
+		try {
+			inf.compute();
+		} catch (e) {
+			/* Obsidian lays it out itself a moment later */
+		}
+	}
+
+	// The rows that are on screen now (at most SR_RISE_MAX of them), in order.
+	rowsOnScreen(it) {
+		const out = [];
+		const vh = window.innerHeight;
+		for (const self of it.view.contentEl.querySelectorAll('.tree-item-self')) {
+			if (self.closest('.is-filtered-out')) continue;
+			const r = self.getBoundingClientRect();
+			if (r.height === 0 || r.bottom < 0) continue;
+			if (r.top > vh) break;
+			out.push(self);
+			if (out.length >= SR_RISE_MAX) break;
+		}
+		return out;
 	}
 
 	// Obsidian shows nothing at all when no heading matches. A message takes the place of the empty list.
