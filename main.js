@@ -28,7 +28,15 @@ const UPDATE_EVERY_MS = 24 * 60 * 60 * 1000; // the automatic check runs at most
 // The version of this code. It travels inside main.js, so it is always the version that is actually running (Obsidian
 // only reads manifest.json at start-up, and reading it from disk ourselves caused a hitch). Keep it equal to the
 // version in manifest.json; the release workflow refuses to publish if they differ.
-const PLUGIN_VERSION = '10.2.6';
+const PLUGIN_VERSION = '11.2.11';
+
+// The oldest Obsidian this version works with. It is built for Obsidian 1.16's bars (floating header, native bottom bar,
+// the new Find bar); on an older one the plugin does nothing but say so. Keep it equal to minAppVersion in manifest.json.
+const MIN_OBSIDIAN = '1.16.2';
+function obsidianTooOld() {
+	const v = obsidian.apiVersion;
+	return typeof v === 'string' && cmpVer(v, MIN_OBSIDIAN) < 0;
+}
 
 // 1 if version a is newer than b, -1 if older, 0 if the same ("1.2.3" style, a leading "v" is ignored).
 function cmpVer(a, b) {
@@ -72,6 +80,9 @@ const DEFAULTS = {
 	holdGuard: true, // while an arrow is held, a sudden jump of the note that the text did not make with it is put back, not kept
 	animateBars: true, // slide/fade the top header and bottom bar while scrolling (with the strip, and Obsidian's own hide-on-scroll)
 	barsMs: 450, // length of that slide, in milliseconds
+	nativeHdrMs: 380, // Native interface: how long the page's part of the header (the note's title) takes to slide away and back
+	nativeHdrClassic: false, // Native interface: the header has the buttons it had before (no right-sidebar box; Reading/Editing button back)
+	nativeHdrDelay: 0, // Native interface: how long it waits before it starts, so it can be matched to Android's own slide
 	pageBubble: true, // a small circle with the page number pops out of the bar while the note scrolls
 	arrowTap: 'heading', // what tapping an arrow does: 'step' (scroll Step per tap) or 'heading' (jump to the next or previous heading)
 	pageHaptics: true, // phone or tablet: a light buzz when the page changes (works with the bubble off too)
@@ -1083,6 +1094,7 @@ class FullScreenGuard {
 			document.body.style.removeProperty(FSG_EDGE_VARS[edge]);
 			if (o[edge]) document.body.style.setProperty(FSG_EDGE_VARS[edge], o[edge]); // whatever was there before the guard
 		}
+		document.body.style.removeProperty('--window-inset-top');
 		this._origInline = null;
 		this._applied = '';
 		this._reserved = null;
@@ -1127,6 +1139,11 @@ class FullScreenGuard {
 			if (edge === side) document.body.style.setProperty(FSG_EDGE_VARS[edge], value + 'px');
 			else document.body.style.removeProperty(FSG_EDGE_VARS[edge]);
 		}
+		// Obsidian 1.16 (Android) also keeps the real top inset in --window-inset-top, which the native header, the sheets and
+		// the pop-up windows are placed from instead of --safe-area-inset-top. Left alone it says 0 with the status bar
+		// hidden, and those parts sit up behind the camera, so it is given the same space (on <body>, over the app's own).
+		if (side === 'top') document.body.style.setProperty('--window-inset-top', value + 'px');
+		else document.body.style.removeProperty('--window-inset-top');
 		this._applied = key;
 		this._reserved = { side, value };
 		this.nudgeLayout();
@@ -1599,12 +1616,23 @@ class BookmarksModal extends Modal {
 		this.lift.start();
 		this.titleEl.setText('Page bookmarks');
 		this.contentEl.addClass('nm-bm-modal');
-		// A dimmed backdrop behind the list, in the theme's page colour (see .nm-bm-glass).
-		// The backdrop fades in with the list.
+		// The darkness behind the list (see .nm-bm-glass) belongs to this page alone: the long-press popup has none, so
+		// nothing is swapped when the page opens. The darkness settles in slowly while the list rises into place.
 		this.containerEl.addClass('nm-bm-glass');
 		const bg = this.containerEl.querySelector('.modal-bg');
-		if (bg && bg.animate && !prefersReducedMotion()) {
-			bg.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 240, easing: 'ease-out', fill: 'backwards' });
+		const panel = this.containerEl.querySelector('.modal');
+		if (!prefersReducedMotion()) {
+			try {
+				if (bg && bg.animate) bg.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 380, easing: 'cubic-bezier(0.22, 0.61, 0.36, 1)', fill: 'backwards' });
+				if (panel && panel.animate) {
+					panel.animate(
+						[{ opacity: 0, transform: 'translateY(18px) scale(0.97)' }, { opacity: 1, transform: 'none' }],
+						{ duration: 360, delay: 40, easing: 'cubic-bezier(0.2, 0.9, 0.25, 1)', fill: 'backwards' }
+					);
+				}
+			} catch (e) {
+				/* no animation */
+			}
 		}
 		this.render();
 	}
@@ -1614,35 +1642,53 @@ class BookmarksModal extends Modal {
 		this.contentEl.empty();
 	}
 
-	// The list and its backdrop fade out together (a short fade), then the pop-up really closes. Whatever happens to the
-	// animation, the pop-up is closed shortly after, so it can never get stuck open.
-	// `after` (optional) runs once the list is really gone, so whatever follows (going to a bookmark) never overlaps the
-	// closing, which is what raised and dropped the keyboard.
+	// Leaving: the list sinks and fades quickly (180 ms), and the darkness behind it lifts more slowly (320 ms), so the note
+	// is uncovered after the list is gone. `after` (optional) runs once the list itself is gone, so whatever follows (going
+	// to a bookmark) never overlaps the closing, which is what raised and dropped the keyboard; the lifting darkness then
+	// finishes over the note that was gone to. Whatever happens to the animations, the pop-up is closed shortly after, so
+	// it can never get stuck open.
 	close(after) {
 		if (this._closing) return;
 		const run = typeof after === 'function' ? after : null;
 		const el = this.containerEl;
-		if (!el || !el.animate || prefersReducedMotion()) {
+		const panel = el ? el.querySelector('.modal') : null;
+		const bg = el ? el.querySelector('.modal-bg') : null;
+		if (!el || !panel || !panel.animate || prefersReducedMotion()) {
 			this._closing = true;
 			super.close();
 			if (run) window.setTimeout(run, 0);
 			return;
 		}
 		this._closing = true;
+		let ran = false;
 		let done = false;
+		const runAfter = () => {
+			if (ran) return;
+			ran = true;
+			if (run) window.setTimeout(run, 0);
+		};
 		const finish = () => {
 			if (done) return;
 			done = true;
 			super.close();
-			if (run) window.setTimeout(run, 0);
+			runAfter();
 		};
 		try {
-			const a = el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 150, easing: 'ease-in', fill: 'forwards' });
-			a.onfinish = finish;
+			const p = panel.animate(
+				[{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateY(14px) scale(0.97)' }],
+				{ duration: 180, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' }
+			);
+			p.onfinish = runAfter;
+			if (bg && bg.animate) {
+				const b = bg.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 320, easing: 'cubic-bezier(0.2, 0.6, 0.3, 1)', fill: 'forwards' });
+				b.onfinish = finish;
+			} else {
+				p.onfinish = finish;
+			}
 		} catch (e) {
 			finish();
 		}
-		window.setTimeout(finish, 260);
+		window.setTimeout(finish, 440);
 	}
 
 	render() {
@@ -1651,7 +1697,7 @@ class BookmarksModal extends Modal {
 		const all = this.bm.list;
 		if (!all.length) {
 			this.keptNote(c);
-			c.createDiv({ cls: 'nm-bm-empty', text: 'No bookmarks yet. Long-press the search button and choose "Bookmark this page".' });
+			c.createDiv({ cls: 'nm-bm-empty', text: 'No bookmarks yet. Hold the search button and choose "Bookmark this page".' });
 			return;
 		}
 		this.sr = null;
@@ -1817,6 +1863,373 @@ function searchButtonOf(el) {
 	if (!a) return null;
 	if (a.classList.contains('mobile-navbar-action-quick-switcher')) return a;
 	return a.querySelector('.lucide-search, [data-icon="search"]') ? a : null; // other builds of the bar
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The bottom bar's search button, under Obsidian 1.16's Native interface
+//
+// With Native interface on (Settings > Appearance, on by default), Android draws the bottom bar itself. It does not touch
+// the DOM buttons: a tap calls the button's own onClick, and a long press is only handed on if the button has a menu
+// that opens "on hold". So the touch listeners (SearchFind, PageBookmarks) never hear anything. Obsidian's own button
+// object (app.mobileNavbar.buttons.get('quick-switcher')) is the door in:
+//   - its onClick is wrapped: a tap opens Find in the note (when that setting is on and a note is open);
+//   - a menu "on hold" is set that opens the bookmark popup (when Page bookmarks is on).
+// With Native interface off the touch listeners work as before, and nothing is changed on the button. Everything is
+// put back as it was when the setting is off or the plugin is turned off.
+// ---------------------------------------------------------------------------------------------------------------
+// Pop-up menus (a note's "..." menu and the like) on phones: Obsidian lets them run the full height of the screen, which puts
+// them under the camera cut-out and the status bar above and the gesture bar below. This keeps each one inside the safe
+// area, lets its list scroll when it does not fit, and moves it up or down just enough to stay in view. Bottom sheets
+// (.mod-sheet) are Obsidian's own and are left alone.
+// Obsidian's Native interface draws the header buttons itself, from what getAndroidHeader() returns. That list always ends
+// with a button for the right sidebar and leaves out the note's Reading/Editing button. This wraps that one function so the
+// header has the buttons it had before the Native interface: the plugin's buttons, the Reading/Editing button, the three
+// dots. Anything unexpected leaves Obsidian's own list as it is.
+class NativeHeader {
+	constructor(plugin) {
+		this.plugin = plugin;
+		this.app = plugin.app;
+		this._n = null;
+	}
+
+	get on() {
+		return Platform.isMobile && this.plugin.settings.nativeHdrClassic === true;
+	}
+
+	start() {
+		this.hook();
+		this.poke();
+	}
+
+	stop() {
+		const n = this._n;
+		if (n) {
+			this._n = null;
+			// Only if it is still ours (see the tab arrows, which do the same for the bottom bar).
+			if (n.chrome.getAndroidHeader === n.wrapper) {
+				if (n.own) n.chrome.getAndroidHeader = n.original;
+				else delete n.chrome.getAndroidHeader;
+			}
+			this.poke(n.chrome);
+		}
+	}
+
+	hook() {
+		const nc = this.app.nativeChrome;
+		if (!nc || this._n || typeof nc.getAndroidHeader !== 'function') return;
+		const original = nc.getAndroidHeader;
+		const own = Object.prototype.hasOwnProperty.call(nc, 'getAndroidHeader');
+		const self = this;
+		const wrapper = function (...args) {
+			const out = original.apply(this, args);
+			try {
+				self.patch(this, out);
+			} catch (e) {
+				/* the header stays Obsidian's own */
+			}
+			return out;
+		};
+		nc.getAndroidHeader = wrapper;
+		this._n = { chrome: nc, original, own, wrapper };
+	}
+
+	// The Reading/Editing button of the note on show, if it has one.
+	modeButton(nc) {
+		if (typeof nc.getHeaderView !== 'function' || typeof nc.getHeaderButtons !== 'function') return null;
+		const hb = nc.getHeaderButtons(nc.getHeaderView());
+		if (!hb || !hb.el || !Array.isArray(hb.buttons)) return null;
+		const kids = Array.from(hb.el.children || []);
+		for (const el of kids) {
+			const b = hb.buttons.find((x) => x && x.el === el);
+			if (b && b.role === 'view-mode' && el.offsetParent !== null) return b;
+		}
+		return null;
+	}
+
+	patch(nc, out) {
+		if (!this.on || !out || !Array.isArray(out.actions)) return;
+		let acts = out.actions.filter((b) => !(b && b.id === 'view-actions:right-sidebar'));
+		if (!acts.some((b) => b && b.id === 'view-actions:mode') && typeof nc.getNativeButton === 'function') {
+			const mode = this.modeButton(nc);
+			if (mode) {
+				const nb = nc.getNativeButton('view-actions:mode', mode);
+				const at = acts.findIndex((b) => b && b.id === 'view-actions:more');
+				if (at >= 0) acts.splice(at, 0, nb);
+				else acts.push(nb);
+			}
+		}
+		out.actions = acts;
+	}
+
+	poke(nc) {
+		try {
+			const c = nc || this.app.nativeChrome;
+			if (c && typeof c.requestPost === 'function') {
+				c.lastMessage = null;
+				c.requestPost();
+			}
+		} catch (e) {
+			/* it is sent at the next change anyway */
+		}
+	}
+}
+
+// Where the small "Tab 2 of 5" pill goes, just above the bottom bar. A bar wide enough for it (more than the pill and a margin
+// each side) gets the pill centred on it; a bar narrower than that (only the tab and search buttons) gets it lined up with the
+// bar's left edge, the way the bookmark popup is. The bar's size is read each time the pill shows, so as the bar grows (an arrow
+// appears) the pill moves to its middle. With the Native interface the bar is the pill Android draws at the left, not the red button.
+function placeTabPill(plugin, el) {
+	const vh = window.innerHeight;
+	let barLeft = null;
+	let barWidth = 0;
+	let top = vh - 70;
+	try {
+		const bm = plugin.bookmarks;
+		if (bm && typeof bm.nativeBar === 'function' && bm.nativeBar()) {
+			const g = bm.nativeGeometry();
+			barLeft = g.left;
+			barWidth = g.width;
+			top = g.top;
+		} else {
+			const nav = document.querySelector('.mobile-navbar');
+			const r = nav && nav.isConnected ? nav.getBoundingClientRect() : null;
+			if (r && r.height > 0 && r.width > 0) {
+				barLeft = r.left;
+				barWidth = r.width;
+				top = r.top;
+			}
+		}
+	} catch (e) {
+		/* centred above where a bar of the usual size would be */
+	}
+	const pw = el.offsetWidth || 96;
+	let cx = window.innerWidth / 2;
+	if (barLeft !== null) cx = barWidth >= pw + 32 ? barLeft + barWidth / 2 : barLeft + pw / 2;
+	el.style.left = Math.round(cx) + 'px';
+	el.style.bottom = Math.max(16, Math.round(vh - top + 10)) + 'px';
+}
+
+class MenuFit {
+	constructor(plugin) {
+		this.plugin = plugin;
+		this.mo = null;
+		this.probe = null;
+		this.pending = new Set();
+		this.raf = 0;
+	}
+
+	wanted() {
+		return !this.plugin._unloaded && Platform.isMobile;
+	}
+
+	start() {
+		if (this.mo || !this.wanted()) return;
+		this.mo = new MutationObserver((list) => {
+			for (const r of list) {
+				for (const n of Array.from(r.addedNodes)) {
+					if (n instanceof HTMLElement && n.classList.contains('menu')) this.queue(n);
+				}
+			}
+		});
+		this.mo.observe(document.body, { childList: true });
+		for (const m of Array.from(document.body.querySelectorAll(':scope > .menu'))) this.queue(m);
+	}
+
+	stop() {
+		if (this.mo) this.mo.disconnect();
+		this.mo = null;
+		if (this.raf) cancelAnimationFrame(this.raf);
+		this.raf = 0;
+		this.pending.clear();
+		if (this.probe) this.probe.remove();
+		this.probe = null;
+		for (const m of Array.from(document.body.querySelectorAll(':scope > .menu'))) this.reset(m);
+	}
+
+	queue(menu) {
+		this.pending.add(menu);
+		if (this.raf) return;
+		// two frames: Obsidian positions the menu after it is added
+		this.raf = requestAnimationFrame(() => {
+			this.raf = requestAnimationFrame(() => {
+				this.raf = 0;
+				const all = Array.from(this.pending);
+				this.pending.clear();
+				for (const m of all) this.fit(m);
+			});
+		});
+	}
+
+	insets() {
+		if (!this.probe) {
+			this.probe = document.body.createDiv();
+			Object.assign(this.probe.style, {
+				position: 'fixed',
+				left: '0',
+				top: '0',
+				width: '0',
+				height: '0',
+				visibility: 'hidden',
+				pointerEvents: 'none',
+				paddingTop: 'max(var(--safe-area-inset-top, 0px), var(--window-inset-top, 0px), var(--view-header-top-offset, 0px))',
+				paddingBottom: 'max(var(--safe-area-inset-bottom, 0px), var(--window-inset-bottom, 0px))',
+			});
+		}
+		const cs = getComputedStyle(this.probe);
+		return { top: parseFloat(cs.paddingTop) || 0, bottom: parseFloat(cs.paddingBottom) || 0 };
+	}
+
+	reset(menu) {
+		menu.style.removeProperty('max-height');
+		const sc = menu.querySelector(':scope > .menu-scroll');
+		if (sc) {
+			sc.style.removeProperty('overflow-y');
+			sc.style.removeProperty('min-height');
+			for (const c of Array.from(sc.children)) c.style.removeProperty('flex-shrink');
+		}
+	}
+
+	fit(menu) {
+		if (!this.wanted() || !menu.isConnected || menu.classList.contains('mod-sheet')) return;
+		const { top, bottom } = this.insets();
+		const gap = 12;
+		const minTop = top + gap;
+		const maxBottom = window.innerHeight - bottom - gap;
+		const room = Math.max(160, Math.min(maxBottom - minTop, Math.round(window.innerHeight * 0.72)));
+		menu.style.setProperty('max-height', room + 'px', 'important');
+		const sc = menu.querySelector(':scope > .menu-scroll');
+		if (sc) {
+			sc.style.setProperty('overflow-y', 'auto', 'important');
+			sc.style.setProperty('min-height', '0', 'important');
+			for (const c of Array.from(sc.children)) c.style.setProperty('flex-shrink', '0');
+		}
+		const r = menu.getBoundingClientRect();
+		let y = r.top;
+		if (r.bottom > maxBottom) y = maxBottom - r.height;
+		if (y < minTop) y = minTop;
+		if (Math.abs(y - r.top) > 0.5) menu.style.setProperty('top', y + 'px', 'important');
+	}
+}
+
+class NativeNav {
+	constructor(plugin) {
+		this.plugin = plugin;
+		this.app = plugin.app;
+		this.isReady = false;
+		this.on = false;
+		this.saved = null; // { ut, onClick, menu, wrapped, ours }
+		this.mo = null;
+		this.refs = [];
+	}
+
+	wanted() {
+		return !this.plugin._unloaded && this.isReady && Platform.isMobile;
+	}
+
+	ready() {
+		this.isReady = true;
+		this.sync();
+	}
+
+	sync() {
+		if (!this.wanted()) {
+			this.stop();
+			return;
+		}
+		if (!this.on) this.start();
+		this.apply();
+	}
+
+	// Is the native bar the one in use right now?
+	native() {
+		try {
+			const c = this.app.nativeChrome;
+			return !!(c && typeof c.isShown === 'function' && c.isShown());
+		} catch (e) {
+			return false;
+		}
+	}
+
+	button() {
+		try {
+			const nb = this.app.mobileNavbar;
+			const g = nb && nb.buttons;
+			const ut = g && typeof g.get === 'function' ? g.get('quick-switcher') : null;
+			return ut && ut.state && typeof ut.setOnClick === 'function' && typeof ut.setMenu === 'function' ? ut : null;
+		} catch (e) {
+			return null;
+		}
+	}
+
+	start() {
+		this.on = true;
+		// Native interface can be switched while the app runs: it adds or removes a class on the body.
+		this.mo = new MutationObserver(() => this.apply());
+		this.mo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+		const ws = this.app.workspace;
+		this.refs.push([ws, ws.on('layout-change', () => this.apply())]);
+	}
+
+	stop() {
+		if (!this.on) return;
+		this.on = false;
+		if (this.mo) this.mo.disconnect();
+		this.mo = null;
+		for (const [owner, ref] of this.refs.splice(0)) {
+			try {
+				owner.offref(ref);
+			} catch (e) {
+				/* already gone */
+			}
+		}
+		this.restore();
+	}
+
+	// The tap: Find in the note, when the setting is on and a note is open. true = handled.
+	tap() {
+		if (!this.native()) return false; // not native: the touch listeners (and the DOM click) do this
+		const sf = this.plugin.searchFind;
+		if (!sf || !sf.wanted() || !this.app.workspace.getActiveViewOfType(MarkdownView)) return false;
+		sf.find();
+		return true;
+	}
+
+	apply() {
+		if (!this.on) return;
+		const ut = this.button();
+		if (!ut) return;
+		if (this.saved && this.saved.ut !== ut) this.saved = null; // the bar was rebuilt: the old button is gone
+		if (!this.saved) {
+			const self = this;
+			const saved = (this.saved = { ut, onClick: ut.state.onClick, menu: ut.state.menu, wrapped: null, ours: null });
+			saved.wrapped = function (ev) {
+				if (self.tap()) return undefined;
+				return saved.onClick ? saved.onClick.apply(this, arguments) : undefined;
+			};
+			ut.setOnClick(saved.wrapped);
+		}
+		const bm = this.plugin.bookmarks;
+		const hold = this.native() && !!bm && bm.wanted();
+		const s = this.saved;
+		if (hold) {
+			if (!s.ours) s.ours = { on: 'hold', show: (pos) => bm.holdAt(pos) };
+			if (ut.state.menu !== s.ours) ut.setMenu(s.ours);
+		} else if (s.ours && ut.state.menu === s.ours) {
+			ut.setMenu(s.menu);
+		}
+	}
+
+	restore() {
+		const s = this.saved;
+		this.saved = null;
+		if (!s) return;
+		try {
+			if (s.ut.state.onClick === s.wrapped) s.ut.setOnClick(s.onClick);
+			if (s.ours && s.ut.state.menu === s.ours) s.ut.setMenu(s.menu);
+		} catch (e) {
+			/* the button is gone */
+		}
+	}
 }
 
 class SearchFind {
@@ -2715,9 +3128,9 @@ class FindStyle {
 		bar.classList.add('nm-find-sr');
 		field.classList.add('nm-find-field');
 		const ownSwipe = srNoSwipe(bar); // a sideways swipe in the bar moves the cursor, it does not slide the note
-		// The X inside the field, like the other search bars: it turns in when there is text in the box and clears it, and turns
-		// away when the box is empty. (Closing Find is then left to Obsidian's own close X at the end of the buttons, which the
-		// style sheet shows only while the box is empty; the branch below that closes Find is a safety net.)
+		// The X inside the field is the only X: with text in the box it clears the text, and tapped again (box empty) it clears
+		// the replace box too and closes Find. Obsidian's own close X, at the end of the buttons, is hidden by the style sheet
+		// (it is still clicked from here to close).
 		const x = document.createElement('button');
 		x.type = 'button';
 		x.className = 'nm-find-clear';
@@ -2730,6 +3143,12 @@ class FindStyle {
 				input.dispatchEvent(new Event('input', { bubbles: true })); // Obsidian searches again, with nothing
 				input.focus();
 			} else {
+				// The second tap: whatever is left (a word to replace with) is cleared too, and Find closes.
+				const rep = bar.querySelector('.document-replace-input');
+				if (rep && rep.value) {
+					rep.value = '';
+					rep.dispatchEvent(new Event('input', { bubbles: true }));
+				}
 				const close = bar.querySelector('.document-search-close-button');
 				if (close) close.click();
 			}
@@ -3793,6 +4212,238 @@ class OutlineSearch {
 	}
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// The long-press popup (BookmarkSheet)
+//
+// Obsidian's own Menu is not used for this any more. On a phone it is a bottom sheet with a grabber and its own dark
+// layer (.suggestion-bg), and that layer was swapped for a second one when the bookmarks page opened (a flash). This
+// popup is the plugin's own: a card that sits on the bottom bar and grows out of the button you are holding, and has no dark
+// layer at all. The darkness belongs to the bookmarks page (see BookmarksModal), so it is there only while that page is.
+//
+// It is plain DOM on document.body, so it needs nothing from Obsidian except setIcon, and the Escape key (through
+// Obsidian's keymap scope, so the Android back gesture closes it like any other pop-up).
+//   - Hold and slide: the finger that opened it can slide up onto a row (the row lights up, with a tick of vibration)
+//     and lifting it there chooses it. Lifting anywhere else leaves the card open to be tapped.
+//   - A tap outside the card closes it. That tap is caught by a see-through layer, so nothing under it is pressed.
+//   - It opens with a short spring and closes with a short fade; with "reduce motion" on, it simply appears and goes.
+// ---------------------------------------------------------------------------------------------------------------
+// @sheet-start
+class BookmarkSheet {
+	// opts: { app, anchor: { left, top, width, height }, items: [{ icon, title, sub, badge, disabled, onChoose }], buzz, onClosed }
+	constructor(opts) {
+		this.opts = opts;
+		this.root = null;
+		this.sheet = null;
+		this.itemEls = [];
+		this.hot = -1;
+		this.closing = false;
+		this.scope = null;
+		this.timer = 0;
+		this.offs = [];
+	}
+
+	get isOpen() {
+		return !!this.root && !this.closing;
+	}
+
+	static el(tag, cls, text) {
+		const e = document.createElement(tag);
+		if (cls) e.className = cls;
+		if (text !== undefined && text !== null) e.textContent = text;
+		return e;
+	}
+
+	open() {
+		const o = this.opts;
+		const mk = BookmarkSheet.el;
+		const root = (this.root = mk('div', 'nm-sheet-root'));
+		// A see-through layer over everything: a tap on it closes the card and presses nothing underneath.
+		const catcher = mk('div', 'nm-sheet-catch');
+		catcher.addEventListener('click', (e) => {
+			e.preventDefault();
+			e.stopPropagation();
+			this.close();
+		});
+		catcher.addEventListener('contextmenu', (e) => e.preventDefault());
+		const sheet = (this.sheet = mk('div', 'nm-sheet'));
+		sheet.setAttribute('role', 'menu');
+		o.items.forEach((it, i) => {
+			const b = mk('button', 'nm-sheet-item');
+			b.type = 'button';
+			b.setAttribute('role', 'menuitem');
+			b.style.setProperty('--i', String(i));
+			if (it.disabled) {
+				b.classList.add('is-disabled');
+				b.setAttribute('aria-disabled', 'true');
+			}
+			const ic = mk('span', 'nm-sheet-ic');
+			try {
+				setIcon(ic, it.icon);
+			} catch (e) {
+				/* no icon */
+			}
+			const tx = mk('span', 'nm-sheet-tx');
+			tx.appendChild(mk('span', 'nm-sheet-title', it.title));
+			if (it.sub) tx.appendChild(mk('span', 'nm-sheet-sub', it.sub));
+			b.appendChild(ic);
+			b.appendChild(tx);
+			if (it.badge) b.appendChild(mk('span', 'nm-sheet-badge', it.badge));
+			b.addEventListener('click', (e) => {
+				e.preventDefault();
+				e.stopPropagation();
+				this.choose(i);
+			});
+			sheet.appendChild(b);
+			this.itemEls.push(b);
+		});
+		root.appendChild(catcher);
+		root.appendChild(sheet);
+		document.body.appendChild(root);
+		this.place();
+
+		// Escape (and the Android back gesture) through Obsidian's own keymap, like its other pop-ups.
+		const Sc = obsidian.Scope;
+		const km = o.app && o.app.keymap;
+		if (Sc && km && typeof km.pushScope === 'function') {
+			try {
+				this.scope = new Sc();
+				this.scope.register([], 'Escape', () => {
+					this.close();
+					return false;
+				});
+				km.pushScope(this.scope);
+			} catch (e) {
+				this.scope = null;
+			}
+		}
+		const onResize = () => this.close();
+		window.addEventListener('resize', onResize);
+		this.offs.push(() => window.removeEventListener('resize', onResize));
+
+		if (prefersReducedMotion()) {
+			root.classList.add('is-in', 'is-still');
+		} else {
+			void root.offsetWidth; // the first state is drawn, then the card grows into the second
+			root.classList.add('is-in');
+		}
+	}
+
+	// Sits on the bottom bar: the same left and right edges and the same corner shape, a small gap above it. It still grows
+	// out of the held button (the origin of the growth is the button's centre).
+	place() {
+		const a = this.opts.anchor;
+		const sheet = this.sheet;
+		const vh = window.innerHeight;
+		sheet.style.left = Math.round(a.left) + 'px';
+		if (a.fit) {
+			// Starts at the bar's left edge but is as wide as its words need (never narrower than the bar, never off the screen).
+			sheet.style.width = 'max-content';
+			sheet.style.minWidth = Math.round(a.width) + 'px';
+			sheet.style.maxWidth = Math.max(a.width, Math.round(window.innerWidth - a.left - 16)) + 'px';
+		} else {
+			sheet.style.width = Math.round(a.width) + 'px';
+		}
+		sheet.style.bottom = Math.max(8, Math.round(vh - a.top + 8)) + 'px';
+		sheet.style.setProperty('--nm-ox', Math.round(a.originX) + 'px');
+		if (a.radius) {
+			sheet.style.borderRadius = a.radius + 'px';
+			sheet.style.setProperty('--nm-r', a.radius + 'px');
+		}
+	}
+
+	// The row under a point, or -1.
+	itemAt(x, y) {
+		for (let i = 0; i < this.itemEls.length; i++) {
+			const r = this.itemEls[i].getBoundingClientRect();
+			if (x >= r.left - 4 && x <= r.right + 4 && y >= r.top && y <= r.bottom) return i;
+		}
+		return -1;
+	}
+
+	setHot(i) {
+		if (i === this.hot) return;
+		if (this.hot >= 0 && this.itemEls[this.hot]) this.itemEls[this.hot].classList.remove('is-hot');
+		this.hot = i;
+		if (i >= 0 && this.itemEls[i]) {
+			this.itemEls[i].classList.add('is-hot');
+			if (typeof this.opts.buzz === 'function') this.opts.buzz();
+		}
+	}
+
+	// A finger sliding over the card: the row under it lights up (a disabled row does not).
+	highlightAt(x, y) {
+		if (!this.isOpen) return;
+		const i = this.itemAt(x, y);
+		this.setHot(i >= 0 && !this.opts.items[i].disabled ? i : -1);
+	}
+
+	clearHot() {
+		this.setHot(-1);
+	}
+
+	// The finger that slid here lifts: a row under it is chosen. Returns true when one was.
+	releaseAt(x, y) {
+		if (!this.isOpen) return false;
+		const i = this.itemAt(x, y);
+		this.clearHot();
+		if (i < 0 || this.opts.items[i].disabled) return false;
+		this.choose(i);
+		return true;
+	}
+
+	choose(i) {
+		const it = this.opts.items[i];
+		if (!this.isOpen || !it || it.disabled) return;
+		this.close();
+		try {
+			if (typeof it.onChoose === 'function') it.onChoose();
+		} catch (e) {
+			console.error('My Note Minimap: bookmark popup', e);
+		}
+	}
+
+	release() {
+		for (const off of this.offs.splice(0)) off();
+		if (this.scope) {
+			try {
+				this.opts.app.keymap.popScope(this.scope);
+			} catch (e) {
+				/* already gone */
+			}
+			this.scope = null;
+		}
+	}
+
+	close() {
+		if (!this.root || this.closing) return;
+		this.closing = true;
+		this.release();
+		this.clearHot();
+		const root = this.root;
+		const still = prefersReducedMotion();
+		root.classList.remove('is-in');
+		root.classList.add('is-out');
+		const done = () => this.destroy();
+		if (still) done();
+		else this.timer = window.setTimeout(done, 200); // the fade is 150 ms; a little spare so it can never get stuck
+	}
+
+	// Gone at once, with no animation (the feature is switched off, or the plugin is unloading).
+	destroy() {
+		if (this.timer) window.clearTimeout(this.timer);
+		this.timer = 0;
+		this.release();
+		const root = this.root;
+		this.root = null;
+		this.closing = true;
+		if (root && root.parentNode) root.parentNode.removeChild(root);
+		const cb = this.opts.onClosed;
+		this.opts.onClosed = null;
+		if (typeof cb === 'function') cb();
+	}
+}
+// @sheet-end
+
 class PageBookmarks {
 	constructor(plugin) {
 		this.plugin = plugin;
@@ -3803,6 +4454,9 @@ class PageBookmarks {
 		this.refs = [];
 		this.timer = 0;
 		this.hold = null;
+		this.sheet = null; // the popup that is open (BookmarkSheet)
+		this.sliding = false; // the finger that opened the popup is still down, and can slide onto a row
+		this.pressEl = null; // the button that shows the hold ring
 		this.eating = false; // the click that follows a long press is to be swallowed
 		this.cleanups = new Set(); // follow-up checks still running after going to a bookmark
 		this.purgeTimer = 0;
@@ -3882,13 +4536,17 @@ class PageBookmarks {
 		};
 		add(document, 'pointerdown', (e) => this.down(e), { capture: true, passive: true });
 		add(document, 'pointermove', (e) => this.move(e), { capture: true, passive: true });
-		add(document, 'pointerup', () => this.cancel(), { capture: true, passive: true });
-		add(document, 'pointercancel', () => this.cancel(), { capture: true, passive: true });
+		add(document, 'pointerup', (e) => this.up(e), { capture: true, passive: true });
+		add(document, 'pointercancel', () => this.aborted(), { capture: true, passive: true });
+		// While the finger slides over the popup the page must not start to scroll (that would cancel the touch).
+		add(document, 'touchmove', (e) => {
+			if (this.sliding && e.cancelable) e.preventDefault();
+		}, { capture: true, passive: false });
 		// Cancels the click that ends a long press, before it reaches the button's own handler (quick switcher).
 		add(document, 'click', (e) => this.click(e), { capture: true });
 		// Android also raises a context menu on a long press: not on this button.
 		add(document, 'contextmenu', (e) => {
-			if (this.hold || this.eating || this.searchButton(e.target)) e.preventDefault();
+			if (this.hold || this.eating || this.sheet || this.searchButton(e.target)) e.preventDefault();
 		}, { capture: true });
 		const vault = this.app.vault;
 		this.refs.push([vault, vault.on('rename', (f, old) => this.renamed(f, old))]);
@@ -3903,6 +4561,9 @@ class PageBookmarks {
 		if (!this.on) return;
 		this.on = false;
 		this.cancel();
+		this.sliding = false;
+		if (this.sheet) this.sheet.destroy();
+		this.sheet = null;
 		if (this.purgeTimer) window.clearInterval(this.purgeTimer);
 		this.purgeTimer = 0;
 		this.eating = false;
@@ -3919,23 +4580,55 @@ class PageBookmarks {
 
 	down(e) {
 		this.eating = false; // a new touch begins: whatever click was waiting is over
+		this.sliding = false;
 		this.cancel();
+		if (this.sheet && this.sheet.isOpen) return; // the popup is up: presses belong to it (or to the layer that closes it)
 		if (e.pointerType === 'mouse' && e.button !== 0) return;
 		const btn = this.searchHit(e);
 		if (!btn) return;
 		this.hold = { x: e.clientX, y: e.clientY, btn };
+		// A ring grows on the button while it is held, so the hold is seen to be working (see .nm-bm-pressing).
+		this.pressEl = btn;
+		btn.classList.add('nm-bm-pressing');
 		this.timer = window.setTimeout(() => this.fire(), BM_HOLD_MS);
 	}
 
 	move(e) {
+		if (this.sliding && this.sheet) {
+			this.sheet.highlightAt(e.clientX, e.clientY);
+			return;
+		}
 		if (!this.hold || this.timer === 0) return;
 		if (Math.hypot(e.clientX - this.hold.x, e.clientY - this.hold.y) > BM_MOVE_PX) this.cancel();
+	}
+
+	// The ring on the button goes away.
+	unpress() {
+		if (this.pressEl) this.pressEl.classList.remove('nm-bm-pressing');
+		this.pressEl = null;
 	}
 
 	cancel() {
 		if (this.timer) window.clearTimeout(this.timer);
 		this.timer = 0;
 		this.hold = null;
+		this.unpress();
+	}
+
+	// The finger lifts. After a hold that opened the popup, lifting on a row chooses it; lifting anywhere else leaves the
+	// popup open to be tapped.
+	up(e) {
+		const slid = this.sliding;
+		this.sliding = false;
+		this.cancel();
+		if (slid && this.sheet && this.sheet.isOpen && e) this.sheet.releaseAt(e.clientX, e.clientY);
+	}
+
+	// The system took the touch over (a scroll, a call): nothing is chosen, the popup stays.
+	aborted() {
+		this.sliding = false;
+		if (this.sheet) this.sheet.clearHot();
+		this.cancel();
 	}
 
 	click(e) {
@@ -3945,40 +4638,134 @@ class PageBookmarks {
 		e.preventDefault();
 	}
 
-	fire() {
-		const hold = this.hold;
-		this.timer = 0;
-		if (!hold || !this.wanted()) return;
-		this.eating = true;
+	buzz(ms) {
 		try {
-			if (CAN_BUZZ && Platform.isMobile) navigator.vibrate(14);
+			if (CAN_BUZZ && Platform.isMobile) navigator.vibrate(ms);
 		} catch (err) {
 			/* no buzz */
 		}
-		const r = hold.btn.getBoundingClientRect();
-		this.showMenu(r.left + r.width / 2, r.top);
 	}
 
-	// ----- the menu ---------------------------------------------------------------------------------------------
+	fire() {
+		const hold = this.hold;
+		this.timer = 0;
+		if (!hold || !this.wanted()) {
+			this.cancel();
+			return;
+		}
+		this.eating = true;
+		this.buzz(14);
+		this.unpress();
+		this.sliding = true;
+		this.showSheet(hold.btn);
+	}
 
-	showMenu(x, y) {
+	// ----- the popup --------------------------------------------------------------------------------------------
+
+	// A long press delivered by Obsidian's native bottom bar (see NativeNav): there is no DOM touch to follow, so the popup is
+	// opened for tapping. `pos` is where Obsidian says the button is.
+	holdAt(pos) {
+		if (!this.wanted()) return;
+		this.cancel();
+		this.eating = false;
+		this.sliding = false;
+		this.buzz(14);
+		this.showSheet(null, pos);
+	}
+
+	nativeBar() {
+		try {
+			const nc = this.app.nativeChrome;
+			return document.body.classList.contains('has-native-chrome') && !!nc && (typeof nc.isShown !== 'function' || nc.isShown());
+		} catch (e) {
+			return false;
+		}
+	}
+
+	// Where Android draws the bottom bar's pill. Its width follows how many buttons the bar has right now (read live, so it grows when
+	// the arrows appear). Obsidian's own rectangle for it is not used: it puts the left edge at 28, where Android draws it at 16.
+	nativeGeometry() {
+		let n = 4;
+		let left = 0;
+		try {
+			const nc = this.app.nativeChrome;
+			const safe = typeof nc.getSafeArea === 'function' ? nc.getSafeArea() : { left: 0 };
+			left = Number(safe.left) || 0;
+			const tb = nc.getAndroidToolbar(false, safe);
+			if (tb && Array.isArray(tb.buttons) && tb.buttons.length) n = tb.buttons.length;
+		} catch (e) {
+			/* the usual four buttons */
+		}
+		const cs = getComputedStyle(document.body);
+		const px = (name, d) => {
+			const v = parseFloat(cs.getPropertyValue(name));
+			return Number.isFinite(v) && v > 0 ? v : d;
+		};
+		const height = px('--navbar-height', 64);
+		const above = px('--navbar-bottom-offset', 16);
+		return { left: left + 16, width: n * 48 + 16, height, top: window.innerHeight - above - height, radius: height / 2 };
+	}
+
+	showSheet(btn, pos) {
+		if (this.sheet) this.sheet.destroy();
 		const here = this.here();
 		const same = here ? this.findSame(here) : null;
-		const menu = new Menu();
-		menu.addItem((it) => {
-			it.setTitle(same ? 'Edit this bookmark (' + same.name + ')' : here ? 'Bookmark this page (' + here.label + ')' : 'Bookmark this page (open a note first)');
-			it.setIcon(same ? 'bookmark-check' : 'bookmark-plus');
-			if (!here) it.setDisabled(true);
-			else it.onClick(() => this.save(here, same));
+		const n = this.list.length;
+		if (!btn) btn = document.querySelector('.mobile-navbar-action-quick-switcher');
+		const vw = window.innerWidth;
+		const vh = window.innerHeight;
+		// The bottom bar (the pill the button sits in); the popup lines up with it. With the native bar the DOM bar is only a
+		// ghost, but it is laid out where the native one is drawn. If it is not there (or slid off the screen), the popup sits
+		// above where a bar of the usual size would be.
+		const bar = btn ? btn.closest('.mobile-navbar-actions') || btn.closest('.mobile-navbar') || btn : null;
+		let r = bar ? bar.getBoundingClientRect() : null;
+		if (!r || r.width < 40 || r.height < 20 || r.top > vh - 20) {
+			const w = Math.min(vw - 24, 316);
+			r = { left: (vw - w) / 2, top: vh - 96, width: w, height: 64 };
+		}
+		const br = btn && btn.getBoundingClientRect().width ? btn.getBoundingClientRect() : { left: pos && typeof pos.x === 'number' ? pos.x : r.left + r.width / 2, width: pos && pos.width ? pos.width : 0 };
+		let radius = bar ? parseFloat(getComputedStyle(bar).borderTopLeftRadius) : NaN;
+		radius = Number.isFinite(radius) ? Math.max(18, Math.min(30, radius)) : 24;
+		// Under the Native interface the bar Android draws is not the ghost one in the page: it is a fully rounded pill at the
+		// left edge, not centred. Its size follows Obsidian's own constants (dPe 16 from the edge, 48 per button, 8 at each end,
+		// --navbar-height high, --navbar-bottom-offset above the bottom), which matches a measured screenshot of it: 16 from the
+		// edge, 208 wide with four buttons, 64 high, 16 above the bottom. The popup takes that left edge, width, height,
+		// position and roundness (half the bar's height).
+		let nativeFit = false;
+		if (this.nativeBar()) {
+			nativeFit = true;
+			const nb = this.nativeGeometry();
+			if (nb) {
+				r = { left: nb.left, top: nb.top, width: nb.width, height: nb.height };
+				radius = nb.radius;
+			}
+		}
+		const sheet = new BookmarkSheet({
+			app: this.app,
+			anchor: { left: r.left, top: r.top, width: r.width, height: r.height, originX: br.left + br.width / 2 - r.left, radius, fit: nativeFit },
+			buzz: () => this.buzz(6),
+			items: [
+				{
+					icon: same ? 'bookmark-check' : 'bookmark-plus',
+					title: same ? 'Edit this bookmark' : 'Bookmark this page',
+					sub: !here ? 'Open a note first' : (same ? same.name : here.label) + ' \u00b7 ' + this.noteName(here),
+					disabled: !here,
+					onChoose: () => this.save(here, same),
+				},
+				{
+					icon: 'bookmark',
+					title: 'Bookmarks',
+					sub: n ? 'All your saved pages' : 'None saved yet',
+					badge: n ? String(n) : '',
+					onChoose: () => this.open(),
+				},
+			],
+			onClosed: () => {
+				if (this.sheet === sheet) this.sheet = null;
+			},
 		});
-		menu.addSeparator();
-		menu.addItem((it) => {
-			const n = this.list.length;
-			it.setTitle(n ? 'Bookmarks (' + n + ')' : 'Bookmarks');
-			it.setIcon('bookmark');
-			it.onClick(() => this.open());
-		});
-		menu.showAtPosition({ x, y });
+		this.sheet = sheet;
+		sheet.open();
 	}
 
 	open() {
@@ -4369,6 +5156,9 @@ class TabArrows {
 		this._tabWatch = null;
 		this._tabIdx = undefined;
 		this._warned = false;
+		this._leaf = null; // the tab on screen at the last look (a swipe on the bar changes it without a tap)
+		this._native = null; // Obsidian's native bar: { chrome, original, own }
+		this._nativeBtns = null; // the bar's arrow buttons while they are taken over
 	}
 
 	get s() {
@@ -4442,8 +5232,9 @@ class TabArrows {
 		// Obsidian greys the arrows by history, and sets that again whenever the active note changes. After its own
 		// handlers have run, they are set again by tabs.
 		const ws = this.app.workspace;
-		this.refs.push([ws, ws.on('active-leaf-change', () => this.look())]);
-		this.refs.push([ws, ws.on('layout-change', () => this.look())]);
+		this.refs.push([ws, ws.on('active-leaf-change', () => (this.seen(), this.look()))]);
+		this.refs.push([ws, ws.on('layout-change', () => (this.seen(), this.look()))]);
+		this._leaf = this.tabs().leaf;
 		this.look();
 	}
 
@@ -4462,8 +5253,10 @@ class TabArrows {
 		this._tabWatch = null;
 		this._down = null;
 		this._handled = null;
+		this._leaf = null;
 		this.hideToast(true);
 		this.restoreTabButton();
+		this.unhookNative();
 		this.release();
 	}
 
@@ -4482,7 +5275,7 @@ class TabArrows {
 			if (cand && (i = leaves.indexOf(cand)) >= 0) break;
 		}
 		if (i < 0) i = leaves.findIndex((l) => l.containerEl && l.containerEl.offsetParent); // whichever tab is on screen
-		return { leaves, i };
+		return { leaves, i, leaf: i >= 0 ? leaves[i] : null };
 	}
 
 	go(dir) {
@@ -4495,6 +5288,7 @@ class TabArrows {
 		}
 		// Same call as Obsidian's own tab switcher. No "focus": that would put the cursor in the note, raise the keyboard
 		// and hide the bottom bar.
+		this._leaf = leaves[j]; // so the tab-change listener does not show the pill a second time
 		this.app.workspace.setActiveLeaf(leaves[j]);
 		this.toast('Tab ' + (j + 1) + ' of ' + leaves.length, dir);
 		this.say('tab ' + (j + 1) + ' of ' + leaves.length);
@@ -4522,9 +5316,6 @@ class TabArrows {
 			this._toastText = el.createSpan();
 			this._toastShown = false;
 		}
-		const nav = document.querySelector('.mobile-navbar');
-		const top = nav && nav.isConnected ? nav.getBoundingClientRect().top : window.innerHeight - 70;
-		el.style.bottom = Math.max(16, window.innerHeight - top + 14) + 'px';
 
 		const calm = this.plugin.reducedMotion() || typeof el.animate !== 'function';
 		const at = (x, y, sc) => 'translate(calc(-50% + ' + x + 'px), ' + y + 'px) scale(' + sc + ')';
@@ -4535,6 +5326,7 @@ class TabArrows {
 		window.clearTimeout(this._toastTimer);
 
 		this._toastText.textContent = text;
+		placeTabPill(this.plugin, el);
 		el.style.visibility = 'visible';
 		el.style.opacity = '1';
 		el.style.transform = 'translate(-50%,0)';
@@ -4661,6 +5453,112 @@ class TabArrows {
 		this.go(a.dir);
 	}
 
+	// ----- Obsidian 1.16: the swipe on the bar, and the native bar ---------------------------------------------
+
+	// The tab on screen changed without one of our taps (a swipe on the bottom bar, a tab picked in the switcher): the pill
+	// says which tab it is.
+	seen() {
+		if (!this.on) return;
+		const { leaves, i, leaf } = this.tabs();
+		if (!leaf || leaf === this._leaf) return;
+		const was = this._leaf ? leaves.indexOf(this._leaf) : -1;
+		const first = this._leaf === null;
+		this._leaf = leaf;
+		if (!first && leaves.length > 1) this.toast('Tab ' + (i + 1) + ' of ' + leaves.length, was >= 0 && i < was ? -1 : 1);
+	}
+
+	// With Native interface on, Android draws the bottom bar. A tap on an arrow then calls the button's own onClick (no DOM
+	// click for the listeners above to see), and the arrow is drawn greyed when history is empty. So the two arrow buttons
+	// of Obsidian's bar object are taken over (tap = switch tab, always enabled), and the tab button's label is built from
+	// the chosen "Tab button" setting through a wrapper of getAndroidToolbar(). Hold on an arrow still opens history.
+	hookNative() {
+		const nc = this.app.nativeChrome;
+		if (nc && !this._native && typeof nc.getAndroidToolbar === 'function') {
+			const original = nc.getAndroidToolbar;
+			const own = Object.prototype.hasOwnProperty.call(nc, 'getAndroidToolbar');
+			const self = this;
+			const wrapper = function (...args) {
+				const out = original.apply(this, args);
+				try {
+					self.patchToolbar(out);
+				} catch (e) {
+					/* the label stays Obsidian's own */
+				}
+				return out;
+			};
+			nc.getAndroidToolbar = wrapper;
+			this._native = { chrome: nc, original, own, wrapper };
+		}
+		this.hookArrows();
+		this.pokeNative();
+	}
+
+	hookArrows() {
+		if (this._nativeBtns) return;
+		const g = this.app.mobileNavbar && this.app.mobileNavbar.buttons;
+		if (!g || typeof g.get !== 'function') return;
+		const saved = [];
+		for (const [role, dir] of [['back', -1], ['forward', 1]]) {
+			const ut = g.get(role);
+			if (!ut || !ut.state || typeof ut.setOnClick !== 'function') continue;
+			const orig = ut.state.onClick;
+			const desc = Object.getOwnPropertyDescriptor(ut, 'enabled');
+			ut.setOnClick(() => {
+				if (this.on) this.go(dir);
+				else if (orig) orig();
+			});
+			try {
+				Object.defineProperty(ut, 'enabled', { configurable: true, get: () => true });
+			} catch (e) {
+				/* the arrow may look greyed, but it still works */
+			}
+			saved.push({ ut, orig, desc, wrapped: ut.state.onClick });
+		}
+		this._nativeBtns = saved;
+	}
+
+	unhookNative() {
+		for (const b of this._nativeBtns || []) {
+			try {
+				if (b.ut.state.onClick === b.wrapped) b.ut.setOnClick(b.orig);
+				delete b.ut.enabled;
+				if (b.desc) Object.defineProperty(b.ut, 'enabled', b.desc);
+			} catch (e) {
+				/* the button is gone */
+			}
+		}
+		this._nativeBtns = null;
+		const n = this._native;
+		this._native = null;
+		// Only taken off if it is still ours: the tab pop-up (TabIndicator) wraps the same function, and putting the original
+		// back over a wrapper that was put on top of ours would take that one off too. A wrapper left behind does nothing
+		// while this feature is off (patchToolbar checks).
+		if (n && n.chrome.getAndroidToolbar === n.wrapper) {
+			if (n.own) n.chrome.getAndroidToolbar = n.original;
+			else delete n.chrome.getAndroidToolbar;
+		}
+		this.pokeNative(n && n.chrome);
+	}
+
+	patchToolbar(bar) {
+		if (!this.on || !bar || !Array.isArray(bar.buttons)) return;
+		const btn = bar.buttons.find((b) => b && b.id === 'navbar:tabs');
+		if (!btn) return;
+		const { leaves, i } = this.tabs();
+		if (!leaves.length || i < 0) return;
+		btn.label = this.s.taPill === false && this.s.taTabButton === 'fraction' ? i + 1 + '/' + leaves.length : String(i + 1);
+	}
+
+	pokeNative(nc) {
+		try {
+			const c = nc || (this._native && this._native.chrome) || this.app.nativeChrome;
+			if (c && typeof c.requestPost === 'function') c.requestPost();
+			else if (c && typeof c.post === 'function') c.post();
+		} catch (e) {
+			/* it is sent at the next change anyway */
+		}
+	}
+
 	// ----- how the arrows look ----------------------------------------------------------------------------------
 
 	buttons() {
@@ -4695,6 +5593,7 @@ class TabArrows {
 		this.watchTabButton();
 		this.refresh();
 		this.refreshTabButton();
+		this.hookNative(); // the native bar's label and arrows (does nothing where there is no native bar)
 	}
 
 	// ----- the tab button (the box with the tab count in the bottom bar) ----------------------------------------
@@ -4707,7 +5606,7 @@ class TabArrows {
 	// While the pop-up pill is on it already says which tab you are on, so the tab button shows a plain tabs icon
 	// (no number) and the "Tab button" setting is not used. With the pill off, the chosen setting applies.
 	tabButtonMode() {
-		return this.s.taPill ? 'icon' : this.s.taTabButton;
+		return this.s.taTabButton;
 	}
 
 	// What the tab button shows for tab `i` of `count`.
@@ -4821,6 +5720,321 @@ class TabArrows {
 		} catch (err) {
 			/* the arrows are fixed by the next change of note */
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Tab pop-up
+//
+// Obsidian 1.16 switches tabs by swiping on the bottom bar, but never says which tab you are on: its tab button shows how
+// many tabs are open. This shows a small pill above the bottom bar ("Tab 2 of 5") whenever the tab you are on changes, and
+// makes the tab button show the number of the current tab. Phone and tablet only. It runs while Tab arrows is off; with
+// Tab arrows on, that feature does the same and more.
+// It switches no tabs itself. It listens to Obsidian's own events, and:
+//   - the pill is one element of ours that rises in, changes its text on every new switch, and sinks away;
+//   - the number in the tab button is Obsidian's DOM element, written back whenever Obsidian writes its own count over it;
+//   - with Obsidian's Native interface on (Android draws the bottom bar), the label is built by Obsidian's
+//     getAndroidToolbar(), so that one function is wrapped to put the current tab's number on the tab button.
+// Switching the plugin off gives the number and the function back exactly as Obsidian had them.
+// ---------------------------------------------------------------------------------------------------------------
+class TabIndicator {
+	constructor(plugin) {
+		this.plugin = plugin;
+		this.app = plugin.app;
+		this.isReady = false;
+		this.on = false;
+		this.refs = [];
+		this._leaf = null; // the tab that was on screen at the last look
+		this._tabWatch = null;
+		this._native = null; // { chrome, original, own }
+		this._toast = null;
+		this._toastText = null;
+		this._toastAnim = null;
+		this._toastShown = false;
+		this._toastTimer = 0;
+	}
+
+	wanted() {
+		return !this.plugin._unloaded && this.isReady && Platform.isMobile && this.plugin.settings.taOn !== true; // with Tab arrows on, TabArrows does this
+	}
+
+	ready() {
+		this.isReady = true;
+		this.sync();
+	}
+
+	sync() {
+		if (!this.wanted()) this.stop();
+		else if (!this.on) this.start();
+		else this.look();
+	}
+
+	start() {
+		if (this.on) return;
+		this.on = true;
+		const ws = this.app.workspace;
+		this.refs.push([ws, ws.on('active-leaf-change', () => this.changed())]);
+		this.refs.push([ws, ws.on('layout-change', () => this.changed())]);
+		this._leaf = this.tabs().leaf;
+		this.hookNative();
+		this.look();
+	}
+
+	stop() {
+		if (!this.on) return;
+		this.on = false;
+		for (const [owner, ref] of this.refs.splice(0)) {
+			try {
+				owner.offref(ref);
+			} catch (e) {
+				/* already gone */
+			}
+		}
+		if (this._tabWatch) this._tabWatch.disconnect();
+		this._tabWatch = null;
+		this._leaf = null;
+		this.hideToast(true);
+		this.restoreTabButton();
+		this.unhookNative();
+	}
+
+	// ----- tabs -------------------------------------------------------------------------------------------------
+
+	// The tabs in the order of Obsidian's tab switcher (the ones its tab count counts), and which one you are on.
+	tabs() {
+		const ws = this.app.workspace;
+		const leaves = [];
+		// Braces matter: Obsidian stops iterating when the callback returns a truthy value, and push() returns the length.
+		ws.iterateRootLeaves((l) => {
+			leaves.push(l);
+		});
+		let i = -1;
+		for (const cand of [ws.activeLeaf, ws.getMostRecentLeaf && ws.getMostRecentLeaf()]) {
+			if (cand && (i = leaves.indexOf(cand)) >= 0) break;
+		}
+		if (i < 0) i = leaves.findIndex((l) => l.containerEl && l.containerEl.offsetParent); // whichever tab is on screen
+		return { leaves, i, leaf: i >= 0 ? leaves[i] : null };
+	}
+
+	// The tab on screen may have changed. A pill only when it is another tab than a moment ago and there is more than one.
+	changed() {
+		if (!this.on) return;
+		const { leaves, i, leaf } = this.tabs();
+		const was = this._leaf ? leaves.indexOf(this._leaf) : -1;
+		if (leaf && leaf !== this._leaf) {
+			const showIt = this._leaf !== null && leaves.length > 1;
+			this._leaf = leaf;
+			if (showIt) this.toast('Tab ' + (i + 1) + ' of ' + leaves.length, was >= 0 && i < was ? -1 : 1);
+		}
+		this.look();
+	}
+
+	look() {
+		if (!this.on) return;
+		this.watchTabButton();
+		this.refreshTabButton();
+		this.refreshNative();
+	}
+
+	// ----- the pill ---------------------------------------------------------------------------------------------
+
+	// One pill is reused: it rises in, a quick second switch slides the new text in from the side you moved to, and it
+	// sinks away a moment after the last switch. `dir` is -1 / 1 (the way you moved).
+	toast(text, dir) {
+		let el = this._toast;
+		if (!el || !el.isConnected) {
+			el = this._toast = document.body.createDiv({ cls: 'nm-ta-pill' });
+			el.setAttribute('aria-hidden', 'true');
+			this._toastText = el.createSpan();
+			this._toastShown = false;
+		}
+
+		const calm = this.plugin.reducedMotion() || typeof el.animate !== 'function';
+		const at = (x, y, sc) => 'translate(calc(-50% + ' + x + 'px), ' + y + 'px) scale(' + sc + ')';
+		const wasShown = this._toastShown;
+		const mid = wasShown && parseFloat(getComputedStyle(el).opacity) > 0.35; // still on screen, even if sinking away
+		if (this._toastAnim) this._toastAnim.cancel();
+		this._toastAnim = null;
+		window.clearTimeout(this._toastTimer);
+
+		this._toastText.textContent = text;
+		placeTabPill(this.plugin, el);
+		el.style.visibility = 'visible';
+		el.style.opacity = '1';
+		el.style.transform = 'translate(-50%,0)';
+		this._toastShown = true;
+
+		if (calm) {
+			if (!mid && typeof el.animate === 'function') el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 120, easing: 'ease-out' });
+		} else if (!mid) {
+			// Rises from a little below, overshoots a touch, and settles.
+			this._toastAnim = el.animate(
+				[
+					{ opacity: 0, transform: at(0, 14, 0.9), offset: 0, easing: 'cubic-bezier(0.2, 0.9, 0.3, 1)' },
+					{ opacity: 1, transform: at(0, -2, 1.025), offset: 0.62, easing: 'ease-out' },
+					{ opacity: 1, transform: at(0, 0, 1), offset: 1 },
+				],
+				{ duration: 340 }
+			);
+		} else {
+			// Already up: a small press, and the new text slides in from the side you moved to.
+			this._toastAnim = el.animate(
+				[
+					{ transform: at(0, 0, 1), offset: 0, easing: 'ease-out' },
+					{ transform: at(0, 0, 1.06), offset: 0.35, easing: 'ease-in-out' },
+					{ transform: at(0, 0, 1), offset: 1 },
+				],
+				{ duration: 260 }
+			);
+			this._toastText.animate(
+				[
+					{ opacity: 0, transform: 'translateX(' + (dir || 1) * 14 + 'px)', filter: 'blur(2px)' },
+					{ opacity: 1, transform: 'translateX(0)', filter: 'blur(0)' },
+				],
+				{ duration: 240, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+			);
+		}
+		this._toastTimer = window.setTimeout(() => this.hideToast(false), 1300);
+	}
+
+	hideToast(now) {
+		window.clearTimeout(this._toastTimer);
+		const el = this._toast;
+		if (!el) return;
+		if (this._toastAnim) this._toastAnim.cancel();
+		this._toastAnim = null;
+		if (now) {
+			el.remove();
+			this._toast = null;
+			this._toastShown = false;
+			return;
+		}
+		if (this.plugin.reducedMotion() || typeof el.animate !== 'function') {
+			el.style.opacity = '0';
+			el.style.visibility = 'hidden';
+			this._toastShown = false;
+			return;
+		}
+		const done = () => {
+			if (this._toastAnim !== anim) return; // shown again in the meantime
+			this._toastAnim = null;
+			this._toastShown = false;
+			el.style.opacity = '0';
+			el.style.visibility = 'hidden';
+			anim.cancel(); // the resting style above now says the same, so the held end frame is not needed
+		};
+		// Sinks a little and shrinks as it fades.
+		const anim = (this._toastAnim = el.animate(
+			[
+				{ opacity: 1, transform: 'translate(-50%, 0) scale(1)' },
+				{ opacity: 0, transform: 'translate(-50%, 8px) scale(0.96)' },
+			],
+			{ duration: 220, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' }
+		));
+		anim.onfinish = done;
+	}
+
+	// ----- the tab button (the box with the tab count in the bottom bar) ----------------------------------------
+
+	tabNumberEl() {
+		const nb = this.app.mobileNavbar;
+		return (nb && nb.tabButtonEl) || document.querySelector('.mobile-navbar-tabs-number');
+	}
+
+	// Writes the number of the tab you are on into the button, when it shows something else.
+	refreshTabButton() {
+		if (!this.on) return;
+		const el = this.tabNumberEl();
+		if (!el) return;
+		const { leaves, i } = this.tabs();
+		if (!leaves.length || i < 0) return;
+		const text = String(i + 1);
+		if (el.dataset.taSig === text && el.textContent === text) return; // already showing it (Obsidian writing its count over it makes this false)
+		const changed = el.dataset.taSig !== undefined && el.dataset.taSig !== text;
+		el.dataset.taSig = text;
+		el.textContent = text;
+		if (changed && !this.plugin.reducedMotion() && typeof el.animate === 'function') {
+			// The new number drops in from just below and settles.
+			el.animate([{ opacity: 0, transform: 'translateY(5px) scale(0.8)' }], { duration: 200, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' });
+		}
+	}
+
+	// Gives the tab button back to Obsidian, which shows the number of tabs.
+	restoreTabButton() {
+		const el = this.tabNumberEl();
+		if (!el || el.dataset.taSig === undefined) return;
+		delete el.dataset.taSig;
+		let n = 0;
+		this.app.workspace.iterateRootLeaves(() => {
+			n++;
+		});
+		el.textContent = String(n);
+	}
+
+	// Obsidian writes its own tab count into the tab button whenever the layout changes; this writes ours back over it.
+	watchTabButton() {
+		const el = this.tabNumberEl();
+		if (!el || this._tabWatch) return;
+		this._tabWatch = new MutationObserver(() => this.refreshTabButton());
+		this._tabWatch.observe(el, { childList: true, characterData: true, subtree: true });
+	}
+
+	// ----- Obsidian's Native interface ---------------------------------------------------------------------------
+
+	// Android draws the bottom bar itself and gets the tab button's label from getAndroidToolbar(). That one function is
+	// wrapped, so the label is the number of the current tab. Anything unexpected leaves Obsidian's own label as it is.
+	hookNative() {
+		const nc = this.app.nativeChrome;
+		if (!nc || this._native || typeof nc.getAndroidToolbar !== 'function') return;
+		const original = nc.getAndroidToolbar;
+		const own = Object.prototype.hasOwnProperty.call(nc, 'getAndroidToolbar');
+		const self = this;
+		const wrapper = function (...args) {
+			const out = original.apply(this, args);
+			try {
+				self.patchToolbar(out);
+			} catch (e) {
+				/* the label stays Obsidian's own */
+			}
+			return out;
+		};
+		nc.getAndroidToolbar = wrapper;
+		this._native = { chrome: nc, original, own, wrapper };
+	}
+
+	unhookNative() {
+		const n = this._native;
+		if (!n) return;
+		this._native = null;
+		// Only if it is still ours: Tab arrows wraps the same function, and putting the original back over a wrapper that was
+		// put on top of this one would take that one off too. A wrapper left behind does nothing while this is off.
+		if (n.chrome.getAndroidToolbar === n.wrapper) {
+			if (n.own) n.chrome.getAndroidToolbar = n.original;
+			else delete n.chrome.getAndroidToolbar;
+		}
+		this.pokeNative(n.chrome);
+	}
+
+	patchToolbar(bar) {
+		if (!this.on || !bar || !Array.isArray(bar.buttons)) return;
+		const btn = bar.buttons.find((b) => b && b.id === 'navbar:tabs');
+		if (!btn) return;
+		const { leaves, i } = this.tabs();
+		if (leaves.length && i >= 0) btn.label = String(i + 1);
+	}
+
+	// Asks Obsidian to send the native bar again, so it picks up the new label.
+	pokeNative(nc) {
+		try {
+			if (nc && typeof nc.requestPost === 'function') nc.requestPost();
+			else if (nc && typeof nc.post === 'function') nc.post();
+		} catch (e) {
+			/* it is sent at the next change anyway */
+		}
+	}
+
+	refreshNative() {
+		if (this._native) this.pokeNative(this._native.chrome);
 	}
 }
 
@@ -5793,6 +7007,24 @@ class AttachmentsFeature {
 			}
 		}
 		this.updateExplorerHiding();
+		void this.ensureLeaf();
+	}
+
+	// Once Attachments is on, its list is simply there: a tab in the left sidebar beside Files, with nothing to open. It is
+	// only added if the layout does not hold one already (a saved layout keeps it), and without showing it or taking focus.
+	async ensureLeaf() {
+		if (this._ensuring || !this.on || this.viewError) return;
+		this._ensuring = true;
+		try {
+			const ws = this.app.workspace;
+			if (ws.getLeavesOfType(ATT_VIEW_TYPE).length) return;
+			const leaf = ws.getLeftLeaf(false) || ws.getLeftLeaf(true);
+			if (leaf) await leaf.setViewState({ type: ATT_VIEW_TYPE, active: false });
+		} catch (e) {
+			console.error('My Note Minimap: attachments tab', e);
+		} finally {
+			this._ensuring = false;
+		}
 	}
 
 	// `close`: also close open Attachments views (switching off). On unload they are left in the layout.
@@ -6276,6 +7508,13 @@ class NoteMinimapPlugin extends Plugin {
 	}
 
 	async onload() {
+		if (obsidianTooOld()) {
+			// Nothing is started: no listeners, no styles. Only the settings page, which says what to do.
+			this.tooOld = true;
+			this.addSettingTab(new TooOldSettingTab(this.app, this));
+			new Notice('My Note Minimap ' + PLUGIN_VERSION + ' needs Obsidian ' + MIN_OBSIDIAN + ' or newer (this is ' + obsidian.apiVersion + '). Update Obsidian, or install an older version of the plugin. It is switched off until then.', 12000);
+			return;
+		}
 		const saved = (await this.loadData()) || {};
 		this.settings = Object.assign({}, DEFAULTS, saved);
 		// Own copy: the default array is shared, and adding an exclusion would otherwise change the default itself.
@@ -6430,6 +7669,13 @@ class NoteMinimapPlugin extends Plugin {
 		// Search button opens Find: a tap on the bottom bar's search button searches the note. Off by default.
 		this.searchFind = new SearchFind(this);
 		this.app.workspace.onLayoutReady(() => this.searchFind.ready());
+		this.nativeNav = new NativeNav(this);
+		this.menuFit = new MenuFit(this);
+		this.nativeHeader = new NativeHeader(this);
+		this.app.workspace.onLayoutReady(() => this.nativeHeader.start());
+		this.applyHeaderSync();
+		this.app.workspace.onLayoutReady(() => this.menuFit.start());
+		this.app.workspace.onLayoutReady(() => this.nativeNav.ready());
 
 		// The Find bar's look (the search bars' animations on Obsidian's own bar).
 		this.findStyle = new FindStyle(this);
@@ -6443,6 +7689,9 @@ class NoteMinimapPlugin extends Plugin {
 		// Tab arrows: the bottom bar's arrows switch tabs. Nothing is listening while the setting is off (it is off by default).
 		this.tabArrows = new TabArrows(this);
 		this.app.workspace.onLayoutReady(() => this.tabArrows.ready());
+		// With Tab arrows off, a pop-up still says which tab you are on (see TabIndicator).
+		this.tabIndicator = new TabIndicator(this);
+		this.app.workspace.onLayoutReady(() => this.tabIndicator.ready());
 		this.addCommand({
 			id: 'bookmark-this-page',
 			name: 'Bookmark this page',
@@ -6760,6 +8009,12 @@ class NoteMinimapPlugin extends Plugin {
 		if (key === 'mapEdge') return Platform.isMobile ? Math.max(this.device().insetEdge, MAP_EDGE) : 6;
 		if (key === 'mapTop') return this.minimapAuto().top;
 		if (key === 'mapBottom') return this.minimapAuto().bottom;
+		// The scrollbar and its arrows keep clear of the header and the bottom bar the same way the minimap does: never less than
+		// the device's own margin, and more where the bars (floating over the note in Obsidian 1.16) are measured to need it.
+		if ((key === 'insetTop' || key === 'insetBottom') && Platform.isMobile) {
+			const m = this.minimapAuto();
+			return Math.max(this.device()[key], key === 'insetTop' ? m.top : m.bottom);
+		}
 		return this.device()[key];
 	}
 
@@ -6789,6 +8044,22 @@ class NoteMinimapPlugin extends Plugin {
 		return { top: phone ? Math.max(top, dev.insetTop) : top, bottom: phone ? Math.max(bottom, dev.insetBottom) : bottom };
 	}
 
+	// What a CSS length (made of Obsidian's variables) comes to in px: a hidden element is given it as its height.
+	probeBarSpace(len) {
+		try {
+			let el = this._probeEl;
+			if (!el || !el.isConnected) {
+				el = this._probeEl = document.body.createDiv();
+				el.setAttribute('aria-hidden', 'true');
+				el.style.cssText = 'position:fixed;left:0;top:0;width:0;visibility:hidden;pointer-events:none;';
+			}
+			el.style.height = len;
+			return el.offsetHeight || 0;
+		} catch (e) {
+			return 0;
+		}
+	}
+
 	measureBars(c) {
 		try {
 			const view = this.app.workspace.getActiveViewOfType(MarkdownView);
@@ -6799,6 +8070,18 @@ class NoteMinimapPlugin extends Plugin {
 				const ov = hd.getBoundingClientRect().bottom - ct.getBoundingClientRect().top;
 				if (ov > c.head) c.head = Math.ceil(ov);
 				c.seen = true;
+			}
+			// Obsidian's own numbers for the bars (they hold while the bars are slid away, and before they are drawn): the header
+			// with the gap above it, and the bottom bar with the gap below it. Only on phones for the header (on a tablet it sits
+			// in the page's flow), and not when the bottom bar is a rail at the side.
+			const b = document.body;
+			if (Platform.isPhone && b.classList.contains('is-floating-nav')) {
+				const h = this.probeBarSpace('calc(var(--view-header-top-offset, var(--safe-area-inset-top, 0px)) + var(--view-header-height, 0px))');
+				if (h > c.head && h < window.innerHeight / 3) c.head = Math.ceil(h);
+			}
+			if (!b.classList.contains('has-native-bar') && document.querySelector('.mobile-navbar')) {
+				const n = this.probeBarSpace('calc(var(--navbar-bottom-offset, 0px) + var(--navbar-height, 0px))');
+				if (n > c.nav && n < window.innerHeight / 3) c.nav = Math.ceil(n);
 			}
 			const nav = document.querySelector('.mobile-navbar');
 			if (nav && nav.offsetHeight) {
@@ -6932,6 +8215,7 @@ class NoteMinimapPlugin extends Plugin {
 	}
 
 	onunload() {
+		if (this.tooOld) return;
 		this._unloaded = true;
 		if (this._guardT) clearTimeout(this._guardT);
 		this._guardT = null;
@@ -6939,12 +8223,17 @@ class NoteMinimapPlugin extends Plugin {
 		if (this.bookmarks) this.bookmarks.stop();
 		if (this.attachments) this.attachments.stop(false);
 		if (this.tabArrows) this.tabArrows.stop();
+		if (this.tabIndicator) this.tabIndicator.stop();
+		if (this.nativeNav) this.nativeNav.stop();
+		if (this.menuFit) this.menuFit.stop();
+		if (this.nativeHeader) this.nativeHeader.stop();
 		if (this.searchFind) this.searchFind.stop();
 		if (this.findStyle) this.findStyle.stop();
 		if (this.outlineSearch) this.outlineSearch.stop();
 		document.body.classList.remove('nm-explorer-line');
 		if (this.noteZoom) this.noteZoom.stop();
 		if (this.rotationFix) this.rotationFix.stop();
+		this.applyHeaderSync(); // _unloaded is set: takes the class off
 		this.applyNativeScrollbar();
 		this.removeStartHook();
 		for (const st of this.states.values()) this.ungateRender(st, true);
@@ -6961,6 +8250,8 @@ class NoteMinimapPlugin extends Plugin {
 		this.clearButtons();
 		this.applyButtonColor();
 		this.releaseBars();
+		if (this._probeEl) this._probeEl.remove();
+		this._probeEl = null;
 	}
 
 	// ---- Top header / bottom bar: slide away going down, glide back going up ----
@@ -6989,6 +8280,27 @@ class NoteMinimapPlugin extends Plugin {
 	}
 
 	// Puts the chosen speed and style of the bars' slide on the body, where the stylesheet reads them.
+	// With Obsidian 1.16's Native interface, Android slides the header's buttons and the page slides the note's title, and
+	// the two run on separate clocks. Obsidian's own timing for the page's part (0.2 s fade, 0.3 s slide) is not Android's,
+	// so the title could land before the buttons. This sets one length and one delay for the title, adjustable in settings
+	// until the two move as one. Nothing here touches the bar itself.
+	applyHeaderSync() {
+		const b = document.body;
+		if (this._unloaded || !Platform.isMobile) {
+			b.classList.remove('nm-hdr-sync');
+			b.style.removeProperty('--nm-hdr-ms');
+			b.style.removeProperty('--nm-hdr-delay');
+			return;
+		}
+		const num = (v, d, lo, hi) => {
+			const n = Number(v);
+			return Math.min(hi, Math.max(lo, Number.isFinite(n) ? n : d));
+		};
+		b.classList.add('nm-hdr-sync');
+		b.style.setProperty('--nm-hdr-ms', num(this.settings.nativeHdrMs, 380, 100, 900) + 'ms');
+		b.style.setProperty('--nm-hdr-delay', num(this.settings.nativeHdrDelay, 0, 0, 400) + 'ms');
+	}
+
 	applyBarsLook() {
 		const b = document.body;
 		b.style.setProperty('--nm-bars-ms', this.barsMs() + 'ms');
@@ -7654,11 +8966,8 @@ class NoteMinimapPlugin extends Plugin {
 		document.body.addClass('nm-hold-lite');
 	}
 
-	// The blur comes back only once the bars have finished sliding. It used to come back the moment the note stopped,
-	// which is exactly when the bars start to slide back in: two big blurred layers fading and moving over a page that
-	// has to blur what is behind them on every frame, which showed as a stutter as the bars appeared. If the bars are
-	// still away or moving, look again a little later (never while another hold is running).
-	liteOff(force) {
+	// The blur comes back as soon as the note has stopped.
+	liteOff() {
 		if (!this._lite) return;
 		if (!force && this.settings.animateBars && this.barsBusy()) {
 			if (!this._liteT) {
@@ -7810,9 +9119,72 @@ class NoteMinimapPlugin extends Plugin {
 		return Number.isFinite(v) && v >= 0 ? Math.min(24, v) : DEFAULTS.dragSlop;
 	}
 
+	// With Obsidian 1.16's Native interface Android draws the header's buttons itself, as plain pictures, so the hand's own
+	// notch/eye animation cannot play on it. What can change is the picture it is drawn from: the button's own icon steps
+	// through a few frames (hand, eye, eye with a slash, or the reverse), so it is the button you tapped that animates.
+	// `hidden` true = the strip is now hidden. `kind` 'hide' plays hand > eye > eye-off (or back), 'touch' plays a pointer blink.
+	flashHand(hidden, active, kind) {
+		if (!document.body.classList.contains('has-native-chrome')) return;
+		this.stopFlash();
+		const frames =
+			kind === 'touch'
+				? [active ? 'lucide-pointer' : 'lucide-pointer-off']
+				: hidden
+					? ['lucide-eye', 'lucide-eye-off']
+					: ['lucide-eye', 'lucide-hand'];
+		let i = 0;
+		const final = () => (this.settings.hideScrollbar ? 'lucide-eye-off' : 'lucide-hand');
+		const step = () => {
+			const last = i >= frames.length;
+			const name = last ? final() : frames[i++];
+			for (const btn of this.buttons.values()) this.setNativeIcon(btn, name);
+			try {
+				const nc = this.app.nativeChrome;
+				if (nc && typeof nc.requestPost === 'function') nc.requestPost();
+			} catch (e) {
+				/* no native bar */
+			}
+			if (!last) this._flashT = window.setTimeout(step, kind === 'touch' ? 260 : 170);
+			else this.resendNativeIcon();
+		};
+		// start from the icon the button had before the change
+		step();
+	}
+
+	// Android is told about the bar's buttons in messages that are skipped when they look the same as the last one, and it
+	// loads each button's picture on its own time. After the frames, the final icon is therefore sent again (twice, a moment
+	// apart) with that "same as last" memory cleared, so Android cannot be left showing a frame from the animation.
+	resendNativeIcon() {
+		this._resendT = [];
+		for (const ms of [250, 900]) {
+			this._resendT.push(window.setTimeout(() => {
+				if (this._unloaded) return;
+				const want = this.settings.hideScrollbar ? 'lucide-eye-off' : 'lucide-hand';
+				for (const btn of this.buttons.values()) this.setNativeIcon(btn, want);
+				try {
+					const nc = this.app.nativeChrome;
+					if (nc) {
+						nc.lastMessage = null;
+						if (typeof nc.requestPost === 'function') nc.requestPost();
+					}
+				} catch (e) {
+					/* no native bar */
+				}
+			}, ms));
+		}
+	}
+
+	// A new animation, or leaving, ends the one that is running (its frames and the two re-sends after it).
+	stopFlash() {
+		window.clearTimeout(this._flashT);
+		for (const t of this._resendT || []) window.clearTimeout(t);
+		this._resendT = [];
+	}
+
 	async toggleTouch() {
 		this.settings.touchEnabled = !this.settings.touchEnabled;
 		await this.saveSettings();
+		this.flashHand(!!this.settings.hideScrollbar, this.settings.touchEnabled, 'touch');
 		const off = !this.settings.touchEnabled;
 		this.toast(this.barName() + ' touch: ' + (off ? 'off' : 'on') + (off && this.arrowsOn() ? ' (arrows still work)' : ''), off && this.arrowsOn() ? 1100 : 600);
 	}
@@ -7821,6 +9193,7 @@ class NoteMinimapPlugin extends Plugin {
 		this.settings.hideScrollbar = !this.settings.hideScrollbar;
 		await this.saveSettings();
 		const hid = this.settings.hideScrollbar;
+		this.flashHand(hid, this.settings.touchEnabled, 'hide');
 		this.toast(this.barName() + (hid ? ' hidden' : ' shown'), 600);
 	}
 
@@ -7907,6 +9280,7 @@ class NoteMinimapPlugin extends Plugin {
 				const btn = view.addAction('hand', 'Scrollbar touch', () => this.toggleTouch());
 				this.bindLongPress(btn);
 				this.decorateButton(btn);
+				this.bindNativeHold(view, btn);
 				this.buttons.set(view, btn);
 			}
 		}
@@ -7919,6 +9293,36 @@ class NoteMinimapPlugin extends Plugin {
 		this.refreshButtons();
 	}
 
+	// Obsidian 1.16's Native interface: Android draws the header's buttons itself, as copies of ours, and hands a long
+	// press on a copy back only if the button's own object (in view.headerButtons) has a menu "on hold". That menu is the
+	// long-press action (hide / show the strip). The native copy also takes its picture from the icon's class name, so
+	// while the strip is hidden the class says eye-off (see refreshButtons). The DOM button is hidden in that mode.
+	bindNativeHold(view, btn) {
+		try {
+			const group = view.headerButtons;
+			const ut = group && Array.isArray(group.buttons) ? group.buttons.find((b) => b.el === btn) : null;
+			if (!ut || typeof ut.setMenu !== 'function') return;
+			btn._nmUt = ut;
+			ut.setMenu({ on: 'hold', show: () => this.toggleHide() });
+		} catch (e) {
+			/* no native bar here: the DOM long press does it */
+		}
+	}
+
+	// The icon the native copy of the button is drawn from: a hand, or an eye with a slash while the strip is hidden.
+	nativeIcon(btn) {
+		this.setNativeIcon(btn, this.settings.hideScrollbar ? 'lucide-eye-off' : 'lucide-hand');
+	}
+
+	setNativeIcon(btn, want) {
+		const svg = btn.querySelector('svg.svg-icon');
+		if (!svg) return;
+		if (svg.dataset.nmIcon === want) return;
+		svg.dataset.nmIcon = want;
+		const cl = Array.from(svg.classList).filter((c) => !c.startsWith('lucide-'));
+		svg.setAttribute('class', cl.join(' ') + ' ' + want);
+	}
+
 	// The button is highlighted while the touch area is on.
 	refreshButtons() {
 		this.applyButtonColor();
@@ -7929,6 +9333,7 @@ class NoteMinimapPlugin extends Plugin {
 		for (const btn of this.buttons.values()) {
 			if (btn._nmOn === k) continue;
 			btn._nmOn = k;
+			this.nativeIcon(btn);
 			btn.toggleClass('is-active', on);
 			btn.toggleClass('nm-strip-off', !!this.settings.hideScrollbar);
 			btn.setAttribute(
@@ -7940,6 +9345,7 @@ class NoteMinimapPlugin extends Plugin {
 	}
 
 	clearButtons() {
+		this.stopFlash();
 		for (const btn of this.buttons.values()) btn.remove();
 		this.buttons.clear();
 	}
@@ -8072,11 +9478,14 @@ class NoteMinimapPlugin extends Plugin {
 		this.applyButtonColor();
 		if (this.bookmarks) this.bookmarks.sync();
 		if (this.tabArrows) this.tabArrows.sync();
+		if (this.tabIndicator) this.tabIndicator.sync();
 		if (this.searchFind) this.searchFind.sync();
+		if (this.nativeNav) this.nativeNav.sync();
 		if (this.findStyle) this.findStyle.sync();
 		if (this.outlineSearch) this.outlineSearch.sync();
 		if (this.noteZoom) this.noteZoom.sync();
 		if (this.rotationFix) this.rotationFix.sync();
+		this.applyHeaderSync();
 		if (this.guard) this.guard.syncSoon(); // Full Screen Guard: start or stop at once, apply a changed value after a pause (nothing while it is off)
 		if (this.settings.animateBars && this._barsCls) this.applyBarsLook(); // speed / style of the bars' slide (also after a reset)
 		this.queueFrameRefresh();
@@ -11354,6 +12763,18 @@ class RefreshRateModal extends Modal {
 	}
 }
 
+// Shown instead of the settings when Obsidian is older than MIN_OBSIDIAN.
+class TooOldSettingTab extends PluginSettingTab {
+	display() {
+		const { containerEl } = this;
+		containerEl.empty();
+		new Setting(containerEl).setName('My Note Minimap').setHeading();
+		containerEl.createEl('p', {
+			text: 'Version ' + PLUGIN_VERSION + ' needs Obsidian ' + MIN_OBSIDIAN + ' or newer. This Obsidian is ' + obsidian.apiVersion + ', so the plugin is switched off. Update Obsidian (Settings > General > Check for updates, or the Play Store) and restart it.',
+		});
+	}
+}
+
 class MinimapSettingTab extends PluginSettingTab {
 	constructor(app, plugin) {
 		super(app, plugin);
@@ -12535,7 +13956,7 @@ class MinimapSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('Animate top and bottom bars')
-			.setDesc('Slides the header and bottom bar away while you scroll.')
+			.setDesc("Slides the header and bottom bar away while you scroll. With Obsidian's Native interface on, Android draws the bar and the header's buttons and Obsidian slides the header itself, so the speed and style here do not apply to them.")
 			.addToggle((t) =>
 				t.setValue(p.settings.animateBars).onChange(async (v) => {
 					p.settings.animateBars = v;
@@ -12565,6 +13986,37 @@ class MinimapSettingTab extends PluginSettingTab {
 			slider('Bar animation speed', 'Slide time, in milliseconds.', 'barsMs', 150, 900, 10, () => p.applyBarsLook(), barsFold.inner);
 		}
 
+		if (Platform.isMobile) {
+			new Setting(containerEl)
+				.setName('Classic header buttons (Native interface)')
+				.setDesc("With Obsidian's Native interface on, show the header's buttons as they were before it: the plugin's buttons, the Reading/Editing button, then the three dots, with no right-sidebar button.")
+				.addToggle((t) =>
+					t.setValue(p.settings.nativeHdrClassic === true).onChange(async (v) => {
+						p.settings.nativeHdrClassic = v;
+						await p.saveSettings();
+						if (p.nativeHeader) p.nativeHeader.poke();
+					})
+				);
+			slider(
+				'Header timing (Native interface)',
+				"With Obsidian's Native interface on, Android slides the header's buttons and the page slides the note's title. This is how long the title takes. Raise it if the title lands before the buttons.",
+				'nativeHdrMs',
+				100,
+				900,
+				10,
+				() => p.applyHeaderSync()
+			);
+			slider(
+				'Header delay (Native interface)',
+				'How long the title waits before it starts. Raise it if the title moves before the buttons do.',
+				'nativeHdrDelay',
+				0,
+				400,
+				10,
+				() => p.applyHeaderSync()
+			);
+		}
+
 		// ---- Tab arrows (merged from the Tab Arrows plugin) ----
 		// Off by default. The rows sit in a fold, so they open and close with the same motion as the other groups.
 		host = containerEl;
@@ -12572,7 +14024,7 @@ class MinimapSettingTab extends PluginSettingTab {
 		const taOn = p.settings.taOn === true;
 		new Setting(containerEl)
 			.setName('Arrows switch tabs')
-			.setDesc('Phone and tablet only. The bottom bar arrows switch tabs.')
+			.setDesc('Phone and tablet only. The bottom bar arrows switch tabs. Without it, a pop-up still says which tab you are on.')
 			.addToggle((t) =>
 				t.setValue(taOn).onChange(async (v) => {
 					p.settings.taOn = v;
@@ -12609,17 +14061,12 @@ class MinimapSettingTab extends PluginSettingTab {
 				.addToggle((t) =>
 					t.setValue(p.settings.taPill !== false).onChange(async (v) => {
 						p.settings.taPill = v;
-						this.setFold(taBtnFold.wrap, !v);
 						await p.saveSettings();
 					})
 				);
-			// With the pill on, the tab button is the number-free icon, so there is nothing to choose.
-			host = taFold.inner;
-			const taBtnFold = fold(p.settings.taPill === false);
-			host = containerEl;
-			new Setting(taBtnFold.inner)
+			new Setting(taFold.inner)
 				.setName('Tab button')
-				.setDesc('What the tab button shows.')
+				.setDesc('What the number on the tab button shows: the tab you are on, or the tab out of the total.')
 				.addDropdown((d) =>
 					d
 						.addOption('current', 'Current tab number')
@@ -13510,6 +14957,10 @@ NoteMinimapPlugin.classify = (text) => classify(text, 0).items;
 NoteMinimapPlugin.FullScreenGuard = FullScreenGuard;
 NoteMinimapPlugin.PageBookmarks = PageBookmarks;
 NoteMinimapPlugin.TabArrows = TabArrows;
+NoteMinimapPlugin.TabIndicator = TabIndicator;
+NoteMinimapPlugin.NativeNav = NativeNav;
+NoteMinimapPlugin.MenuFit = MenuFit;
+NoteMinimapPlugin.NativeHeader = NativeHeader;
 NoteMinimapPlugin.SearchFind = SearchFind;
 NoteMinimapPlugin.FindStyle = FindStyle;
 NoteMinimapPlugin.OutlineSearch = OutlineSearch;
