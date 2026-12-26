@@ -28,7 +28,7 @@ const UPDATE_EVERY_MS = 24 * 60 * 60 * 1000; // the automatic check runs at most
 // The version of this code. It travels inside main.js, so it is always the version that is actually running (Obsidian
 // only reads manifest.json at start-up, and reading it from disk ourselves caused a hitch). Keep it equal to the
 // version in manifest.json; the release workflow refuses to publish if they differ.
-const PLUGIN_VERSION = '11.2.11';
+const PLUGIN_VERSION = '11.2.12';
 
 // The oldest Obsidian this version works with. It is built for Obsidian 1.16's bars (floating header, native bottom bar,
 // the new Find bar); on an older one the plugin does nothing but say so. Keep it equal to minAppVersion in manifest.json.
@@ -4685,25 +4685,41 @@ class PageBookmarks {
 	// Where Android draws the bottom bar's pill. Its width follows how many buttons the bar has right now (read live, so it grows when
 	// the arrows appear). Obsidian's own rectangle for it is not used: it puts the left edge at 28, where Android draws it at 16.
 	nativeGeometry() {
+		// How many buttons the bar has right now (it grows when an arrow appears).
 		let n = 4;
-		let left = 0;
+		let safeLeft = 0;
 		try {
 			const nc = this.app.nativeChrome;
 			const safe = typeof nc.getSafeArea === 'function' ? nc.getSafeArea() : { left: 0 };
-			left = Number(safe.left) || 0;
+			safeLeft = Number(safe.left) || 0;
 			const tb = nc.getAndroidToolbar(false, safe);
 			if (tb && Array.isArray(tb.buttons) && tb.buttons.length) n = tb.buttons.length;
 		} catch (e) {
 			/* the usual four buttons */
 		}
-		const cs = getComputedStyle(document.body);
-		const px = (name, d) => {
-			const v = parseFloat(cs.getPropertyValue(name));
-			return Number.isFinite(v) && v > 0 ? v : d;
-		};
-		const height = px('--navbar-height', 64);
-		const above = px('--navbar-bottom-offset', 16);
-		return { left: left + 16, width: n * 48 + 16, height, top: window.innerHeight - above - height, radius: height / 2 };
+		// Where the bar sits comes from the device, not from numbers: Obsidian places it by its own style rules
+		// (--navbar-bottom-offset is the system's bottom inset, such as the three-button navigation bar, plus a gap;
+		// --navbar-height is the bar's height, which differs between phones and tablets). Those rules hold calc() and var(),
+		// which cannot be read back as text, so a hidden probe is given the same rules and the browser works them out.
+		let left = safeLeft + 16;
+		let height = 64;
+		let top = window.innerHeight - 16 - height;
+		try {
+			const probe = document.createElement('div');
+			document.body.appendChild(probe);
+			probe.style.cssText =
+				'position:fixed;visibility:hidden;pointer-events:none;width:0;left:calc(var(--safe-area-inset-left, 0px) + var(--size-4-4, 16px));bottom:var(--navbar-bottom-offset, 16px);height:var(--navbar-height, 64px)';
+			const r = probe.getBoundingClientRect();
+			probe.remove();
+			if (r.height > 20 && r.bottom > r.height && r.bottom <= window.innerHeight + 1) {
+				height = r.height;
+				top = r.top;
+				if (Number.isFinite(r.left) && r.left >= 0) left = r.left;
+			}
+		} catch (e) {
+			/* the usual place */
+		}
+		return { left, width: n * 48 + 16, height, top, radius: height / 2 };
 	}
 
 	showSheet(btn, pos) {
