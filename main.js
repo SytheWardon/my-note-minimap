@@ -28,7 +28,7 @@ const UPDATE_EVERY_MS = 24 * 60 * 60 * 1000; // the automatic check runs at most
 // The version of this code. It travels inside main.js, so it is always the version that is actually running (Obsidian
 // only reads manifest.json at start-up, and reading it from disk ourselves caused a hitch). Keep it equal to the
 // version in manifest.json; the release workflow refuses to publish if they differ.
-const PLUGIN_VERSION = '11.2.12';
+const PLUGIN_VERSION = '11.2.13';
 
 // The oldest Obsidian this version works with. It is built for Obsidian 1.16's bars (floating header, native bottom bar,
 // the new Find bar); on an older one the plugin does nothing but say so. Keep it equal to minAppVersion in manifest.json.
@@ -6278,12 +6278,14 @@ class NoteZoom {
 			this.watchers.delete(view);
 			return;
 		}
+		// Already watched: the observer below keeps the width current, so a zoom step (which does not change it) reads nothing.
+		if (this.watchers.has(view)) return;
 		const set = () => {
 			const w = this.columnWidth(view);
 			if (w > 0) el.style.setProperty('--nm-note-w', w + 'px');
 		};
 		set();
-		if (!this.watchers.has(view) && typeof ResizeObserver === 'function') {
+		if (typeof ResizeObserver === 'function') {
 			let raf = 0;
 			const ro = new ResizeObserver(() => {
 				if (raf) return;
@@ -6375,8 +6377,10 @@ class NoteZoom {
 		const svg = level !== 100 && this.s.zoomSvg !== false;
 		const svgChanged = el.classList.contains('nm-zoom-svg') !== svg;
 		el.classList.toggle('nm-zoom-svg', svg);
-		this.watchColumn(view, svg);
-		this.markSvgs(view, svg);
+		if (svg || svgChanged || this.watchers.has(view) || this.markers.has(view)) {
+			this.watchColumn(view, svg);
+			this.markSvgs(view, svg);
+		}
 		if (level === 100) {
 			if (!now) return svgChanged;
 			el.classList.remove('nm-zoomed');
@@ -6455,11 +6459,18 @@ class NoteZoom {
 	}
 
 	// Puts the note (and, with one shared zoom, every open note) at a level. Returns true when something changed.
-	applyLevel(view, level) {
-		const targets = this.s.zoomPerNote !== true ? this.views() : [view];
+	// `targets` limits it to the notes on screen while a pinch is going on (the ones behind are set when the fingers lift).
+	applyLevel(view, level, targets) {
+		const list = targets || (this.s.zoomPerNote !== true ? this.views() : [view]);
 		let changed = false;
-		for (const v of targets) changed = this.applyTo(v, level) || changed;
+		for (const v of list) changed = this.applyTo(v, level) || changed;
 		return changed;
+	}
+
+	// The notes that are drawn right now and follow this note's zoom.
+	shownViews(view) {
+		if (this.s.zoomPerNote === true) return [view];
+		return this.views().filter((v) => v === view || (v.contentEl && v.contentEl.isConnected && v.contentEl.offsetParent !== null));
 	}
 
 	// Zooms a note to a level, keeping the point (x, y) fixed. Used by the commands.
@@ -6502,7 +6513,10 @@ class NoteZoom {
 			raf: 0,
 			anchor: this.anchorAt(view, x, y), // what is under the fingers now, and stays under them however the text changes
 			quiet: this.plugin.bookmarks ? this.plugin.bookmarks.quietNav() : () => {}, // Obsidian's bars ignore this scrolling
+			targets: this.shownViews(view),
+			diag: this.s.diagnostics ? { steps: 0, work: [], gaps: [], last: 0 } : null, // Scroll diagnostics: how the pinch kept up
 		};
+		document.body.classList.add('nm-pinching');
 		if (e.cancelable) e.preventDefault(); // the page must not start scrolling or zooming itself
 		this.showPill(this.g.level, view);
 	}
@@ -6528,12 +6542,37 @@ class NoteZoom {
 		g.raf = 0;
 		if (g.next === undefined) return;
 		const level = g.next;
+		const t0 = g.diag ? performance.now() : 0;
 		if (level !== g.level) {
-			this.applyLevel(g.view, level);
+			this.applyLevel(g.view, level, g.targets);
 			g.level = level;
 			this.showPill(level);
 		}
 		this.holdAnchor(g.anchor, g.y); // the point stays under the fingers, which also lets two fingers moving together scroll
+		if (g.diag) {
+			const d = g.diag;
+			d.steps++;
+			d.work.push(performance.now() - t0);
+			if (d.last) d.gaps.push(t0 - d.last);
+			d.last = t0;
+		}
+	}
+
+	// Scroll diagnostics: what a pinch cost, shown once when the fingers lift. "work" is the time the note took to be resized and
+	// held in place for one step; "gap" is the time between two steps (more than 20 ms is a step the eye can see).
+	report(d, notes) {
+		if (!d || d.steps < 3) return;
+		const pct = (a, q) => {
+			const b = a.slice().sort((x, y) => x - y);
+			return b[Math.min(b.length - 1, Math.floor(q * (b.length - 1)))];
+		};
+		const f = (n) => Math.round(n * 10) / 10;
+		const late = d.gaps.filter((x) => x > 20).length;
+		new Notice(
+			'Pinch: ' + d.steps + ' steps, ' + notes + ' note' + (notes === 1 ? '' : 's') + ' resized. Work per step: median ' + f(pct(d.work, 0.5)) + ' ms, worst ' + f(pct(d.work, 1)) +
+				' ms. Gap between steps: median ' + f(pct(d.gaps, 0.5)) + ' ms, worst ' + f(pct(d.gaps, 1)) + ' ms; ' + late + ' of ' + d.gaps.length + ' over 20 ms.',
+			12000
+		);
 	}
 
 	touchEnd(e) {
@@ -6546,14 +6585,21 @@ class NoteZoom {
 	endPinch(save) {
 		const g = this.g;
 		if (!g) return;
-		this.g = null;
+		this.g = null; // from here on the scrollbar and the bubble follow the note again
 		if (g.raf) window.cancelAnimationFrame(g.raf);
-		if (save && g.next !== undefined && g.next !== g.level) {
-			this.applyLevel(g.view, g.next);
-			g.level = g.next;
-			this.holdAnchor(g.anchor, g.y);
-		}
+		const final = save && g.next !== undefined ? g.next : g.level;
+		// Every note that follows the zoom (also the ones behind, which were left alone during the pinch) is put at the last size.
+		const changed = this.applyLevel(g.view, final);
+		g.level = final;
+		if (save && changed) this.holdAnchor(g.anchor, g.y);
 		if (save) this.remember(g.view, g.level);
+		document.body.classList.remove('nm-pinching');
+		this.report(g.diag, g.targets ? g.targets.length : 0);
+		try {
+			this.plugin.afterPinch();
+		} catch (err) {
+			/* the strip catches up at its next move */
+		}
 		this.hidePill(900);
 		window.setTimeout(g.quiet, 300);
 	}
@@ -6591,7 +6637,10 @@ class NoteZoom {
 			this.pill.setAttribute('aria-hidden', 'true');
 		}
 		this.pill.textContent = level + '%';
-		this.placePill(view || (this.g && this.g.view) || this.app.workspace.getActiveViewOfType(MarkdownView));
+		// Placed when it appears, not again on every step of a pinch: the bar it sits under does not move meanwhile.
+		if (!(this.g && this.pill.classList.contains('nm-show') && this.pill.dataset.top)) {
+			this.placePill(view || (this.g && this.g.view) || this.app.workspace.getActiveViewOfType(MarkdownView));
+		}
 		this.pill.classList.add('nm-show');
 	}
 
@@ -6846,7 +6895,7 @@ class RotationFix {
 	// ----- scroll snapshots -----
 
 	onScroll() {
-		if (this.rotating || this.snap) return; // ignore scrolls the glitch causes
+		if (this.rotating || this.snap || this.plugin.pinching()) return; // ignore scrolls the glitch (or a pinch) causes
 		const t = Date.now();
 		if (t - this.lastRec < 80) return;
 		this.lastRec = t;
@@ -8273,6 +8322,26 @@ class NoteMinimapPlugin extends Plugin {
 	// ---- Top header / bottom bar: slide away going down, glide back going up ----
 	// Obsidian hides these bars while you scroll. When the strip scrolls the note, we drive
 	// the same thing ourselves and give it a proper transition, so it eases instead of popping.
+
+	// True while two fingers are zooming a note. The scrollbar, the page bubble and their helpers sit still meanwhile (the note is
+	// being re-laid-out and scrolled by the zoom itself, which is not a scroll to follow or to buzz for), and catch up once, together,
+	// when the fingers lift (afterPinch).
+	pinching() {
+		return !!(this.noteZoom && this.noteZoom.g);
+	}
+
+	afterPinch() {
+		this._pageQuiet = performance.now() + 900; // the reflow is not a scroll: no bubble, no buzz
+		for (const st of this.states.values()) {
+			if (st.dead) continue;
+			st.mx = null;
+			st.rect = null;
+			st.pageGeo = null;
+			st.pageVDirty = true;
+			st.cvDirty = true;
+			if (!st.running) this.updateViewport(st);
+		}
+	}
 
 	setBars(hidden) {
 		if (this.barsTimer) {
@@ -9832,6 +9901,10 @@ class NoteMinimapPlugin extends Plugin {
 			st.rect = null;
 			st.pageGeo = null;
 			st.pageVDirty = true;
+			if (this.pinching()) {
+				st.cvDirty = true; // the pinch's own re-layout: one catch-up when the fingers lift (afterPinch)
+				return;
+			}
 			// The keyboard opening or closing changes the note's height in one step; the strip's bottom end is walked to its new place
 			// instead of jumping there (the glide starts from the old size, in this same frame, before anything is drawn).
 			const hh = st.host.clientHeight;
@@ -11433,7 +11506,7 @@ class NoteMinimapPlugin extends Plugin {
 	// Native scrolling (finger on the note, wheel, keyboard) can fire faster than the screen
 	// refreshes. Redraw the thumb once per frame; the engine already redraws every frame itself.
 	queueViewport(st) {
-		if (st.vpQueued || st.running || this.settings.hideScrollbar) return;
+		if (st.vpQueued || st.running || this.settings.hideScrollbar || this.pinching()) return;
 		st.vpQueued = true;
 		requestAnimationFrame(() => {
 			st.vpQueued = false;
@@ -12315,6 +12388,7 @@ class NoteMinimapPlugin extends Plugin {
 	}
 
 	updateViewport(st, livePos) {
+		if (livePos === undefined && this.pinching()) return;
 		const sc = st.scroller;
 		const s = this.settings;
 		const sb = s.style === 'scrollbar';

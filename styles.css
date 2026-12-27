@@ -1849,6 +1849,16 @@ body {
 	overflow-x: auto;
 }
 
+/* While two fingers are zooming a note (the script adds nm-pinching to the body), nothing of the plugin's animates: the note is
+   re-laid-out on every step, and a fade or slide running beside it competes for the same frames. */
+body.nm-pinching .note-minimap,
+body.nm-pinching .note-minimap *,
+body.nm-pinching .nm-page,
+body.nm-pinching .nm-page * {
+	transition: none !important;
+	animation: none !important;
+}
+
 /* The percent shown while zooming. */
 .nm-zoom-pill {
 	position: fixed;
@@ -1865,12 +1875,13 @@ body {
 	font-size: var(--font-ui-medium, 16px);
 	font-variant-numeric: tabular-nums;
 	line-height: 1.2;
+	/* No blur behind this one: it sits over a note that is re-laid-out on every step of the pinch, and a blur there is redrawn on the
+	   graphics chip each time. It is a plain, nearly solid pill instead. */
 	background: var(--background-primary-alt, #1e1e1e);
-	-webkit-backdrop-filter: blur(12px) saturate(1.2);
-	backdrop-filter: blur(12px) saturate(1.2);
 	color: var(--text-normal, #ddd);
 	border: 1px solid var(--background-modifier-border, #444);
 	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+	contain: layout paint;
 	transition: opacity 180ms ease, transform 180ms ease, visibility 0s linear 180ms;
 }
 
@@ -1916,7 +1927,9 @@ body {
 
 /* A slightly see-through pill where the browser can mix colours; the solid colour above is the fallback. */
 @supports (color: color-mix(in srgb, red, blue)) {
-	.nm-zoom-pill,
+	.nm-zoom-pill {
+		background: color-mix(in srgb, var(--background-primary-alt, #1e1e1e) 96%, transparent);
+	}
 	.nm-ta-pill {
 		background: color-mix(in srgb, var(--background-primary-alt, #1e1e1e) 90%, transparent);
 	}
