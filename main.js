@@ -28,7 +28,7 @@ const UPDATE_EVERY_MS = 24 * 60 * 60 * 1000; // the automatic check runs at most
 // The version of this code. It travels inside main.js, so it is always the version that is actually running (Obsidian
 // only reads manifest.json at start-up, and reading it from disk ourselves caused a hitch). Keep it equal to the
 // version in manifest.json; the release workflow refuses to publish if they differ.
-const PLUGIN_VERSION = '11.2.13';
+const PLUGIN_VERSION = '11.2.32';
 
 // The oldest Obsidian this version works with. It is built for Obsidian 1.16's bars (floating header, native bottom bar,
 // the new Find bar); on an older one the plugin does nothing but say so. Keep it equal to minAppVersion in manifest.json.
@@ -81,6 +81,7 @@ const DEFAULTS = {
 	animateBars: true, // slide/fade the top header and bottom bar while scrolling (with the strip, and Obsidian's own hide-on-scroll)
 	barsMs: 450, // length of that slide, in milliseconds
 	nativeHdrMs: 380, // Native interface: how long the page's part of the header (the note's title) takes to slide away and back
+	menuKeepBars: true, // menus stay between the status bar and the bottom bar; one too tall for that is shown as a scrolling pop-up
 	nativeHdrClassic: false, // Native interface: the header has the buttons it had before (no right-sidebar box; Reading/Editing button back)
 	nativeHdrDelay: 0, // Native interface: how long it waits before it starts, so it can be matched to Android's own slide
 	pageBubble: true, // a small circle with the page number pops out of the bar while the note scrolls
@@ -132,6 +133,7 @@ const DEFAULTS = {
 	rgfSettleMs: 160, // ms the screen size must stay unchanged before the layout is released
 	rgfHide: true, // paint a clean background instead of the half-resized frames while turning
 	rgfRestore: true, // keep the same line at the top of the note after turning
+	rgfTrace: false, // record what happens around each turn, for a report (Settings, Rotation fix)
 	// Attachments: hidden until switched on by typing "/ attachment(s) enable" into the settings search (see AttachmentsFeature).
 	attOn: false,
 	attExpanded: [], // folders left open in the Attachments view
@@ -1172,15 +1174,15 @@ class FullScreenGuard {
 		let found;
 		if (!this.s.fsgAuto) found = ' Automatic detection is off.';
 		else if (L.top > 0 || L.side > 0) found = ' Found for this phone: top ' + fmt(L.top) + ', side ' + fmt(L.side) + '.';
-		else if (L.tried) found = ' Nothing could be measured, so the standard ' + FSG_ESTIMATE + ' px status bar height is used as an estimate: raise the slider if the bars still touch the camera.';
-		else found = ' Nothing found yet.';
+		else if (L.tried) found = ' Could not measure, so an estimate of ' + FSG_ESTIMATE + ' px is used. Raise the slider if bars still touch the camera.';
+		else found = ' Not measured yet.';
 		const d = this._diag;
-		if (d && d.hiddenH) found += ' Last check: view ' + Math.round(d.hiddenH) + ' px high with the status bar hidden, ' + Math.round(d.shownH) + ' px with it showing (' + fmt(d.lost) + ' lost), Android reported ' + fmt(d.envShown) + ', the app variables ' + fmt(d.rootTop || 0) + '.';
-		if (this._barVisible === true) found += ' The app says the status bar is still showing.';
-		else if (this._barVisible === false) found += ' The app confirms the status bar is hidden.';
+		if (d && d.hiddenH) found += ' Last check: view ' + Math.round(d.hiddenH) + ' px with the status bar hidden, ' + Math.round(d.shownH) + ' px showing (' + fmt(d.lost) + ' lost). Android: ' + fmt(d.envShown) + ', app variables: ' + fmt(d.rootTop || 0) + '.';
+		if (this._barVisible === true) found += ' Status bar: still showing.';
+		else if (this._barVisible === false) found += ' Status bar: hidden.';
 		return (
 			'Top ' + fmt(r.top) + ', right ' + fmt(r.right) + ', bottom ' + fmt(r.bottom) + ', left ' + fmt(r.left) +
-			'. Camera edge now: ' + side + '.' + found + ' Space used on that edge: ' + fmt(used) + '.'
+			'. Camera edge: ' + side + '.' + found + ' Space used there: ' + fmt(used) + '.'
 		);
 	}
 }
@@ -2016,6 +2018,13 @@ class MenuFit {
 		this.probe = null;
 		this.pending = new Set();
 		this.raf = 0;
+		this.hooked = null;
+		this.fallbackAt = 0;
+		this.anchor = null;
+		this.open = null;
+		this.shownProto = null;
+		this.mq = null;
+		this.noGhost = 0;
 	}
 
 	wanted() {
@@ -2024,10 +2033,24 @@ class MenuFit {
 
 	start() {
 		if (this.mo || !this.wanted()) return;
+		this.hook();
+		this.watchMenus();
 		this.mo = new MutationObserver((list) => {
 			for (const r of list) {
 				for (const n of Array.from(r.addedNodes)) {
-					if (n instanceof HTMLElement && n.classList.contains('menu')) this.queue(n);
+					if (n instanceof HTMLElement && n.classList.contains('menu') && !n.classList.contains('nm-menu-ghost')) {
+						const mine = !!this.fallbackAt && performance.now() - this.fallbackAt < 1500;
+						if (mine) n.classList.add('nm-menu-native');
+						this.fallbackAt = 0;
+						if (mine) {
+							this.fit(n); // placed before it is shown, so it does not move once it is on its way in
+							this.openAnim(n);
+						}
+						this.queue(n);
+					}
+				}
+				for (const n of Array.from(r.removedNodes)) {
+					if (n instanceof HTMLElement && n.classList.contains('nm-menu-native') && !n.classList.contains('nm-menu-ghost')) this.closeAnim(n);
 				}
 			}
 		});
@@ -2036,6 +2059,9 @@ class MenuFit {
 	}
 
 	stop() {
+		this.unhook();
+		this.unwatchMenus();
+		for (const g of Array.from(document.querySelectorAll('.nm-menu-ghost'))) g.remove();
 		if (this.mo) this.mo.disconnect();
 		this.mo = null;
 		if (this.raf) cancelAnimationFrame(this.raf);
@@ -2058,6 +2084,220 @@ class MenuFit {
 				for (const m of all) this.fit(m);
 			});
 		});
+	}
+
+	// With Obsidian's Native interface Android draws the menus, and it lets one run the whole height of the screen: under the status
+	// bar and over the bottom bar. The plugin cannot size Android's menu, so a menu that is too tall for the space between the two bars
+	// is handed back to Obsidian, which shows it as its own pop-up, and that one is kept between the bars and scrolls (see fit).
+	// Android's menu grows out of the button and fades; Obsidian's pop-up just appears and vanishes. This one grows out of the point the
+	// menu was opened from, and on the way out a copy of it fades while the real one is already gone (Obsidian takes the menu off the
+	// page the moment it closes).
+	openAnim(menu) {
+		try {
+			if (prefersReducedMotion() || !menu.animate) return;
+			const r = menu.getBoundingClientRect();
+			const a = this.anchor;
+			const ox = a ? Math.max(0, Math.min(r.width, a.x - r.left)) : r.width;
+			const oy = a ? Math.max(0, Math.min(r.height, a.y - r.top)) : 0;
+			menu.style.transformOrigin = ox + 'px ' + oy + 'px';
+			menu.animate([{ opacity: 0, transform: 'scale(0.86)' }, { opacity: 1, transform: 'scale(1)' }], { duration: 210, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' });
+		} catch (e) {
+			/* it just appears */
+		}
+	}
+
+	// A menu is opened at the button that was tapped. When the screen turns that place is somewhere else (or not there at all), and the
+	// menu stays where it was, half off the screen. Android's own menus close when the screen turns, so any menu that is open does too.
+	watchMenus() {
+		try {
+			const proto = Menu && Menu.prototype;
+			if (proto && typeof proto.showAtPosition === 'function' && !proto.showAtPosition.nmSeen) {
+				const self = this;
+				const orig = proto.showAtPosition;
+				const seen = function (...args) {
+					self.open = this;
+					return orig.apply(this, args);
+				};
+				seen.nmSeen = true;
+				this.shownProto = { proto, orig, seen };
+				proto.showAtPosition = seen;
+			}
+		} catch (e) {
+			this.shownProto = null;
+		}
+		try {
+			this.mq = window.matchMedia('(orientation: portrait)');
+			this.onTurn = () => this.closeOpen();
+			if (this.mq.addEventListener) this.mq.addEventListener('change', this.onTurn);
+			else if (this.mq.addListener) this.mq.addListener(this.onTurn);
+		} catch (e) {
+			this.mq = null;
+		}
+	}
+
+	unwatchMenus() {
+		const h = this.shownProto;
+		this.shownProto = null;
+		try {
+			if (h && h.proto.showAtPosition === h.seen) h.proto.showAtPosition = h.orig;
+		} catch (e) {
+			/* already gone */
+		}
+		try {
+			if (this.mq && this.onTurn) {
+				if (this.mq.removeEventListener) this.mq.removeEventListener('change', this.onTurn);
+				else if (this.mq.removeListener) this.mq.removeListener(this.onTurn);
+			}
+		} catch (e) {
+			/* gone */
+		}
+		this.mq = null;
+		this.open = null;
+	}
+
+	closeOpen() {
+		this.noGhost = performance.now(); // its copy would fade out at the old place
+		for (const g of Array.from(document.querySelectorAll('.nm-menu-ghost'))) g.remove();
+		let closed = false;
+		try {
+			const m = this.open;
+			this.open = null;
+			if (m && typeof m.hide === 'function') {
+				m.hide();
+				closed = true;
+			}
+		} catch (e) {
+			/* try Escape below */
+		}
+		try {
+			if (!closed && document.body.querySelector(':scope > .menu:not(.nm-menu-ghost)')) {
+				document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+			}
+		} catch (e) {
+			/* it stays */
+		}
+	}
+
+	closeAnim(menu) {
+		try {
+			if (this.noGhost && performance.now() - this.noGhost < 600) return;
+			if (prefersReducedMotion() || !document.body) return;
+			const g = menu.cloneNode(true);
+			g.classList.add('nm-menu-ghost');
+			document.body.appendChild(g);
+			if (!g.animate) return g.remove();
+			const an = g.animate([{ opacity: 1, transform: 'scale(1)' }, { opacity: 0, transform: 'scale(0.9)' }], { duration: 150, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' });
+			const gone = () => g.remove();
+			an.onfinish = gone;
+			window.setTimeout(gone, 400);
+		} catch (e) {
+			/* it just goes */
+		}
+	}
+
+	hook() {
+		try {
+			const orig = Menu && Menu.nativePresenter;
+			if (typeof orig !== 'function' || orig.nmFit) return;
+			const self = this;
+			const wrapped = function (menu, pos, doc) {
+				try {
+					if (self.wanted() && self.plugin.settings.menuKeepBars !== false && self.tooTall(menu)) {
+						self.anchor = pos && Number.isFinite(pos.x) ? { x: pos.x, y: pos.y } : null;
+						self.fallbackAt = performance.now(); // the pop-up Obsidian shows next is dressed like Android's menu (see styles.css)
+						// On a phone Obsidian would show its menu as a sheet from the bottom of the screen, as tall as the menu and over the
+						// bottom bar. Asked for a pop-up it is placed at the button, like Android's, and fit keeps it between the bars.
+						if (typeof menu.setSheetOnPhone === 'function') menu.setSheetOnPhone(false);
+						return null;
+					}
+				} catch (e) {
+					/* Android draws it */
+				}
+				return orig.call(this, menu, pos, doc);
+			};
+			wrapped.nmFit = true;
+			this.hooked = { orig, wrapped };
+			Menu.nativePresenter = wrapped;
+		} catch (e) {
+			this.hooked = null;
+		}
+	}
+
+	unhook() {
+		const h = this.hooked;
+		this.hooked = null;
+		try {
+			if (h && Menu.nativePresenter === h.wrapped) Menu.nativePresenter = h.orig;
+		} catch (e) {
+			/* already gone */
+		}
+	}
+
+	// About how tall Android's menu will be: its rows are the standard 48 dp, and a divider between groups adds a little.
+	nativeHeight(menu) {
+		let rows = 0;
+		let seps = 0;
+		for (const it of menu.items || []) {
+			if (it && it.titleEl) rows++;
+			else if (it && it.dom && it.dom.classList && it.dom.classList.contains('menu-separator')) seps++;
+		}
+		return 16 + rows * 48 + seps * 17;
+	}
+
+	tooTall(menu) {
+		const { minTop, maxBottom } = this.bounds();
+		return this.nativeHeight(menu) > maxBottom - minTop;
+	}
+
+	// The space a menu may use: below the status bar (and the camera's space, when Full Screen Guard keeps it clear) and above the
+	// bottom bar while that is showing.
+	// Where the note's header ends. Obsidian hides the native header buttons while one of its own menus overlaps that row (it cannot draw
+	// the web menu over them), so a pop-up that replaces an Android menu starts below it and the buttons stay where they are.
+	headerBottom() {
+		try {
+			let b = 0;
+			for (const el of Array.from(document.querySelectorAll('.view-header'))) {
+				const r = el.getBoundingClientRect();
+				if (r.height > 0 && r.width > 0 && r.top < window.innerHeight * 0.4 && r.bottom > b) b = r.bottom;
+			}
+			return b;
+		} catch (e) {
+			return 0;
+		}
+	}
+
+	bounds(belowHeader) {
+		const { top, bottom } = this.insets();
+		const gap = 12;
+		let t = top;
+		try {
+			const g = this.plugin.guard;
+			if (g && g.running && g.cameraSide() === 'top') t = Math.max(t, g.spaceFor('top', g.measure()));
+		} catch (e) {
+			/* the insets alone */
+		}
+		let maxBottom = window.innerHeight - bottom - gap;
+		const bt = this.barTop();
+		if (bt !== null) maxBottom = Math.min(maxBottom, bt - gap);
+		let minTop = t + gap;
+		if (belowHeader) minTop = Math.max(minTop, this.headerBottom() + 8);
+		return { minTop, maxBottom };
+	}
+
+	// Where the bottom bar starts, or null when it is not on the screen (slid away, or none).
+	barTop() {
+		try {
+			const b = document.body;
+			if (b.classList.contains('is-hidden-nav') || b.classList.contains('nm-bars-hidden')) return null;
+			const bm = this.plugin.bookmarks;
+			if (bm && typeof bm.nativeBar === 'function' && bm.nativeBar()) return bm.nativeGeometry().top;
+			const nav = document.querySelector('.mobile-navbar');
+			const r = nav && nav.isConnected ? nav.getBoundingClientRect() : null;
+			if (r && r.height > 0 && r.width > 0 && r.top > window.innerHeight * 0.4 && r.top < window.innerHeight - 8) return r.top;
+		} catch (e) {
+			/* no bar to keep clear of */
+		}
+		return null;
 	}
 
 	insets() {
@@ -2091,11 +2331,8 @@ class MenuFit {
 
 	fit(menu) {
 		if (!this.wanted() || !menu.isConnected || menu.classList.contains('mod-sheet')) return;
-		const { top, bottom } = this.insets();
-		const gap = 12;
-		const minTop = top + gap;
-		const maxBottom = window.innerHeight - bottom - gap;
-		const room = Math.max(160, Math.min(maxBottom - minTop, Math.round(window.innerHeight * 0.72)));
+		const { minTop, maxBottom } = this.bounds(menu.classList.contains('nm-menu-native'));
+		const room = Math.max(160, maxBottom - minTop);
 		menu.style.setProperty('max-height', room + 'px', 'important');
 		const sc = menu.querySelector(':scope > .menu-scroll');
 		if (sc) {
@@ -3172,7 +3409,15 @@ class FindStyle {
 			it.countEl = el || null;
 			return it.countEl;
 		};
+		// Done in the observer itself (before the next paint), the same moment a :has() rule would have been applied.
+		it.syncMode = () => {
+			const hasMode = Array.from(field.children).some((c) => c.classList && c.classList.contains('document-search-mode-button'));
+			if (field.classList.contains('nm-find-hasmode') !== hasMode) field.classList.toggle('nm-find-hasmode', hasMode);
+		};
 		it.refreshNow = () => {
+			// The mode button (Obsidian shows it in the field while editing) makes room on the field's left: the style sheet is told
+			// by a class, which costs the browser far less than a :has() selector watching the field's children.
+			it.syncMode();
 			const has = input.value.length > 0;
 			const hadText = it.prevHas === true;
 			it.prevHas = has;
@@ -3250,7 +3495,10 @@ class FindStyle {
 		};
 		// The count changes as matches are found; the bar is small, so watching all of it is cheap.
 		try {
-			it.observer = new MutationObserver(() => it.refresh());
+			it.observer = new MutationObserver(() => {
+				it.syncMode();
+				it.refresh();
+			});
 			it.observer.observe(bar, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['class'] });
 		} catch (e) {
 			it.observer = null;
@@ -3537,21 +3785,17 @@ class FindStyle {
 	// fade with them and the line under the bar with them. Then Find really closes, and the note, which would jump up by the height of
 	// the bar, is put back where it was and glides up into its place, with the minimap strip gliding with it (findFlip, the same ease
 	// and time as the bars sliding away, see syncBarsUp). Only opacity and transform move: the bar itself keeps its size and place
-	// until it is gone, because the minimap strip measures it. The keyboard goes down at the start, so it leaves with the bar.
+	// until it is gone, because the minimap strip measures it. The keyboard goes down when the bar goes, in the same moment, so the strip moves once.
 	leave(bar, it, done) {
 		const p = this.plugin;
 		const host = bar.parentElement;
 		const next = bar.nextElementSibling;
 		const barH = bar.getBoundingClientRect().height;
-		const top0 = next ? next.getBoundingClientRect().top : null;
 		it.leaving = true;
 		bar.style.pointerEvents = 'none';
-		try {
-			if (document.activeElement === it.input) it.input.blur();
-		} catch (e) {
-			/* nothing to lower */
-		}
 		if (host) host.classList.add('nm-find-leaving');
+		// The note gets its own layer now, while the bar fades, so the glide that follows does not start with a pause to make one.
+		if (next && next.style) next.style.willChange = 'transform';
 		const anims = [];
 		try {
 			for (const el of Array.from(bar.children)) {
@@ -3576,6 +3820,15 @@ class FindStyle {
 			const ms = this.glideMs();
 			const ease = 'cubic-bezier(0.22, 0.9, 0.25, 1)';
 			if (p) p.findFlip = { until: performance.now() + ms + 100, ms, easing: ease, fn: cubicBezier(0.22, 0.9, 0.25, 1) };
+			const ref = this.noteRef(next); // where the note's text is now, before Find closes
+			// The keyboard goes down in this same moment as the bar leaves the page, so the strip makes one move (the keyboard's and
+			// the bar's together) instead of two one after the other: lowered at the start of the fade the keyboard sent the thumb
+			// down, and then the bar's removal sent it back up.
+			try {
+				if (document.activeElement === it.input) it.input.blur();
+			} catch (e) {
+				/* nothing to lower */
+			}
 			try {
 				done(); // Find really closes: the bar is off the page and the note is where it will stay
 			} catch (e) {
@@ -3593,10 +3846,10 @@ class FindStyle {
 			if (host) host.classList.remove('nm-find-leaving');
 			let glided = false;
 			try {
-				if (!prefersReducedMotion() && next && next.isConnected && next.animate && top0 !== null) {
-					const d = top0 - next.getBoundingClientRect().top; // how far the note jumped up
-					if (d > 1 && Math.abs(d - barH) < 8) {
-						next.animate([{ transform: 'translateY(' + d + 'px)' }, { transform: 'translateY(0)' }], { duration: ms, easing: ease });
+				if (!prefersReducedMotion() && next && next.isConnected && ref) {
+					const d = ref.top - this.noteRefTop(next, ref, 0); // how far the text jumped when Find closed
+					if (d > 1 && Math.abs(d - barH) < Math.max(40, barH)) {
+						this.glideNote(next, ref, ms);
 						glided = true;
 					}
 				}
@@ -3610,10 +3863,106 @@ class FindStyle {
 				/* the next measure puts it right */
 			}
 			if (!glided && p) p.findFlip = null;
+			if (!glided && next && next.style) next.style.willChange = '';
 		};
 		safety = window.setTimeout(finish, FIND_LEAVE_MS + 140);
 		if (anims.length) anims[0].onfinish = finish;
 		else finish();
+	}
+
+	// A piece of the note's text near its top, and where it is on the screen. Find's close is followed by the text where it is
+	// (measured), not where the bar's height says it should be: whatever else shifts the text in that moment (the page growing taller
+	// as the keyboard goes, the note's own top spacing) is then part of the same glide instead of a second, opposite movement.
+	noteRef(next) {
+		try {
+			if (!next || !next.isConnected) return null;
+			const r = next.getBoundingClientRect();
+			let el = document.elementFromPoint(r.left + r.width / 2, r.top + Math.min(60, r.height / 3));
+			if (!el || el === next || !next.contains(el)) el = null;
+			return { el, top: el ? el.getBoundingClientRect().top : r.top };
+		} catch (e) {
+			return null;
+		}
+	}
+
+	// Where the reference is now without the glide's own offset (`tr` is the translate in force).
+	noteRefTop(next, ref, tr) {
+		const el = ref.el && ref.el.isConnected && next.contains(ref.el) ? ref.el : null;
+		return (el ? el.getBoundingClientRect().top : next.getBoundingClientRect().top) - tr;
+	}
+
+	// The text is held where it was and let go of toward where it belongs, over `ms`, along the same curve as the strip. The glide is
+	// one transform animation, which the browser plays on its own (it stays smooth while the page is busy). Only in the first
+	// moments, before anything is drawn, is the distance measured again (a resize in the same frame can move the text a second time),
+	// and the glide is started again from the corrected place, so the text only ever moves from where it was to where it ends up.
+	glideNote(next, ref, ms) {
+		if (next.nmGlide) next.nmGlide.stop();
+		const ease = 'cubic-bezier(0.22, 0.9, 0.25, 1)';
+		const t0 = performance.now();
+		let anim = null;
+		let ro = null;
+		let from = 0;
+		let over = false;
+		const stop = () => {
+			if (over) return;
+			over = true;
+			if (ro) ro.disconnect();
+			ro = null;
+			if (anim) {
+				try {
+					anim.cancel();
+				} catch (e) {
+					/* gone */
+				}
+			}
+			anim = null;
+			next.style.willChange = '';
+			if (next.nmGlide && next.nmGlide.stop === stop) next.nmGlide = null;
+		};
+		const alive = () => !over && next.isConnected && !(ref.el && !ref.el.isConnected);
+		const launch = (d, dur) => {
+			if (anim) anim.cancel();
+			from = d;
+			anim = next.animate([{ transform: 'translateY(' + d + 'px)' }, { transform: 'translateY(0)' }], { duration: dur, easing: ease });
+			anim.onfinish = stop;
+		};
+		// Where the text would be with no glide: where it is now, less the glide's own offset (read from the running animation).
+		const natural = () => {
+			let tr = 0;
+			if (anim) {
+				try {
+					const m = getComputedStyle(next).transform;
+					const mm = m && m !== 'none' ? new DOMMatrixReadOnly(m) : null;
+					tr = mm ? mm.m42 : 0;
+				} catch (e) {
+					tr = 0;
+				}
+			}
+			return this.noteRefTop(next, ref, tr);
+		};
+		next.nmGlide = { stop };
+		if (!alive()) return stop();
+		const d0 = ref.top - this.noteRefTop(next, ref, 0);
+		if (!(Math.abs(d0) > 0.5)) return stop();
+		launch(d0, ms);
+		try {
+			ro = new ResizeObserver(() => {
+				if (!alive()) return stop();
+				const age = performance.now() - t0;
+				if (age > 90) {
+					ro.disconnect();
+					ro = null;
+					return;
+				}
+				// The text moved again before it was drawn: the glide starts over from where the text was, to the new place.
+				// (The running glide's own offset is taken out of what is measured; `from` is the distance the glide was started with.)
+				const want = ref.top - natural();
+				if (Math.abs(want - from) > 1.5) launch(want, Math.max(120, ms - age));
+			});
+			ro.observe(next);
+		} catch (e) {
+			ro = null;
+		}
 	}
 
 	release(bar, it) {
@@ -3625,7 +3974,7 @@ class FindStyle {
 			if (it.observer) it.observer.disconnect();
 			bar.classList.remove('nm-find-sr', 'nm-find-has', 'nm-find-none', 'nm-find-hold', 'nm-find-loading');
 			if (it.ownSwipe) delete bar.dataset.ignoreSwipe;
-			it.field.classList.remove('nm-find-field');
+			it.field.classList.remove('nm-find-field', 'nm-find-hasmode');
 			if (it.countEl) it.countEl.classList.remove('nm-find-count');
 			if (it.x) it.x.remove();
 		} catch (e) {
@@ -6691,9 +7040,13 @@ class NoteZoom {
 //   1. the resize burst is swallowed (capture phase on window, before Obsidian's own listener),
 //   2. the workspace is hidden so the in-between frames are never painted,
 //   3. once the screen size has stopped changing, ONE synthetic resize is released,
-//   4. the note goes back to the line that was at the top before turning, and the workspace fades back in.
+//   4. the note goes back to the line that was at the top before turning (again as its layout settles, and once more a moment after
+//      it is shown, unless it has been touched), and the workspace fades back in as soon as the layout has stopped changing.
 // Keyboard resizes (same orientation) pass straight through untouched. Phone and tablet only.
 const RGF_FLAG = '__nmRotationRelease';
+const RGF_HELD_MS = 30000; // a very long note: how long the line is held while Obsidian is still measuring it (ms)
+const RGF_GUARD_MS = 2500; // how long after the note is shown a change in its height is kept from moving the line (ms)
+const RGF_RENDER_WAIT = 1500; // the longest a long note may be held back while it works out its layout (ms)
 const RGF_MAX_WAIT = 1200; // never hold the screen longer than this (ms)
 
 class RotationFix {
@@ -6714,6 +7067,22 @@ class RotationFix {
 		this.unmaskTimer = 0;
 		this.revealTimer = 0;
 		this.dimLandscape = false;
+		this.refW = 0; // the width and height the screen had when the last resize passed through, to tell a turn from a keyboard
+		this.refH = 0;
+		this.layRaf = 0;
+		this.lateTimer = 0;
+		this.touched = 0;
+		this.releasedAt = 0;
+		this.guardRo = null;
+		this.guardOff = null;
+		this.guardTimer = 0;
+		this.approx = false; // the note is held by what is on the screen, not yet by Obsidian's own layout (see domPlace)
+		this.trc = null; // the trace being recorded (see traceBegin)
+		this.trcWrapped = null;
+		this.trcEndTimer = 0;
+		this.ours = false; // true while the plugin itself moves the note (the trace says who moved it)
+		this.lastReport = '';
+		this.lastReportAt = 0;
 	}
 
 	get s() {
@@ -6742,6 +7111,8 @@ class RotationFix {
 		this.snap = null;
 		this.lastKey = null;
 		this.dimLandscape = this.isDimLandscape();
+		this.refW = window.innerWidth;
+		this.refH = window.innerHeight;
 		const add = (target, type, fn, opts) => {
 			target.addEventListener(type, fn, opts);
 			this.offs.push(() => target.removeEventListener(type, fn, opts));
@@ -6751,6 +7122,18 @@ class RotationFix {
 		// The orientation API fires before the resizes on some WebViews and after them on others.
 		const so = window.screen && window.screen.orientation;
 		if (so && so.addEventListener) add(so, 'change', () => this.onOrientationEvent());
+		// A finger or key on the note after the turn: the late correction (see release) then leaves the note where the person put it.
+		for (const ev of ['touchstart', 'wheel', 'keydown']) {
+			add(
+				document,
+				ev,
+				() => {
+					this.touched = performance.now();
+					if (this.trc) this.tr('input: ' + ev);
+				},
+				{ capture: true, passive: true }
+			);
+		}
 		// "Last good" scroll positions, so the note can be put back.
 		add(document, 'scroll', () => this.onScroll(), { capture: true, passive: true });
 		const ws = this.app.workspace;
@@ -6774,6 +7157,11 @@ class RotationFix {
 		window.clearTimeout(this.maxTimer);
 		window.clearTimeout(this.unmaskTimer);
 		window.clearTimeout(this.revealTimer);
+		window.clearTimeout(this.lateTimer);
+		this.stopGuard();
+		this.traceEnd('plugin stopped');
+		if (this.layRaf) window.cancelAnimationFrame(this.layRaf);
+		this.layRaf = 0;
 		document.body.removeClass('nm-rgf-freeze');
 		document.body.removeClass('nm-rgf-reveal');
 		this.rotating = false;
@@ -6800,26 +7188,55 @@ class RotationFix {
 	// ----- rotation detection -----
 
 	onResizeCapture(e) {
-		if (e[RGF_FLAG]) return; // our own synthetic release: let Obsidian handle it
+		if (e[RGF_FLAG]) {
+			this.tr('resize (the clean one) goes to Obsidian: ' + this.viewportKey());
+			return; // our own synthetic release: let Obsidian handle it
+		}
 		if (!this.rotating) {
-			// Only a flip of width and height counts as a rotation; a keyboard in the same orientation passes through.
-			if (this.isDimLandscape() === this.dimLandscape) return;
+			if (!this.looksLikeTurn()) {
+				// A keyboard, or a window being dragged a little at a time: it passes through, and is what the next one is compared with.
+				this.refW = window.innerWidth;
+				this.refH = window.innerHeight;
+				this.tr('resize passes through (not a turn): ' + this.viewportKey());
+				return;
+			}
 			this.startRotation();
 		}
+		this.tr('resize held back: ' + this.viewportKey());
 		e.stopImmediatePropagation();
-		this.lastKey = null;
+		this.lastKey = this.viewportKey(); // the size at this event: if it is still the size when the wait ends, the turn is over
 		this.armSettle();
+	}
+
+	// A turn flips the screen from portrait to landscape or back. The first resize of it can come at an in-between size that has not
+	// flipped yet (a width of 500 on the way from 360 x 760 to 760 x 360), and that one must not reach Obsidian either, so a big jump of
+	// the width together with the height counts as well. A keyboard changes the height only, and dragging a window moves both a little.
+	looksLikeTurn() {
+		if (this.isDimLandscape() !== this.dimLandscape) return true;
+		const dw = Math.abs(window.innerWidth - this.refW);
+		const dh = Math.abs(window.innerHeight - this.refH);
+		// A slow phone can pause between the sizes of one turn for longer than the settle delay. A size change just after a release is
+		// the rest of that turn, not a keyboard, and must not reach Obsidian on its own either.
+		if (this.releasedAt && performance.now() - this.releasedAt < 900 && (dw >= 24 || dh >= 24)) return true;
+		return dw >= Math.max(48, this.refW * 0.2) && dh >= 24;
 	}
 
 	onOrientationEvent() {
 		if (!this.rotating) this.startRotation();
-		this.lastKey = null;
+		this.tr('orientation event: ' + this.viewportKey());
+		this.lastKey = this.viewportKey();
 		this.armSettle();
 	}
 
 	startRotation() {
 		this.rotating = true;
+		window.clearTimeout(this.lateTimer);
+		this.stopGuard();
+		if (this.layRaf) window.cancelAnimationFrame(this.layRaf);
+		this.layRaf = 0;
+		this.traceBegin();
 		this.snap = this.pickSnapshot(Date.now());
+		this.traceState('turn noticed; remembered place ' + (this.snap ? this.snap.scroll : 'none'));
 		if (this.s.rgfHide !== false) {
 			window.clearTimeout(this.unmaskTimer);
 			window.clearTimeout(this.revealTimer);
@@ -6854,29 +7271,399 @@ class RotationFix {
 		window.clearTimeout(this.maxTimer);
 		this.rotating = false;
 		this.dimLandscape = this.isDimLandscape();
+		this.refW = window.innerWidth;
+		this.refH = window.innerHeight;
+		this.releasedAt = performance.now();
+		this.tr('release: size is steady at ' + this.viewportKey());
+
+		// Obsidian puts a reading view back at the position it has stored (view.scroll) after every resize, and it stores a position on
+		// every scroll event, so the scrolls the turn caused have left a wrong one there. Put the right one back first, and its own
+		// correction then agrees with ours instead of undoing it a moment after the note is shown.
+		this.fixStored();
 
 		// One clean resize for Obsidian (and every plugin listening to it).
 		const ev = new Event('resize');
 		ev[RGF_FLAG] = true;
 		window.dispatchEvent(ev);
 
-		// Re-measure the editor once, then put the scroll back, then reveal.
-		window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
-			if (!this.on) return;
-			this.nudgeEditor();
-			this.restore();
-		}));
+		// Re-measure the editor, put the scroll back as the text settles, and show the note once its layout has stopped changing.
 		window.clearTimeout(this.unmaskTimer);
-		this.unmaskTimer = window.setTimeout(() => {
-			if (!this.on) return;
-			this.restore();
-			document.body.addClass('nm-rgf-reveal');
-			document.body.removeClass('nm-rgf-freeze');
-			window.clearTimeout(this.revealTimer);
-			this.revealTimer = window.setTimeout(() => document.body.removeClass('nm-rgf-reveal'), 260);
-			this.snap = null;
-			this.record(true);
-		}, 100);
+		this.settleLayout();
+	}
+
+	// The note that is on the screen, to see when it has stopped changing size.
+	noteBox() {
+		try {
+			const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+			const root = view && (view.contentEl || view.containerEl);
+			return root ? root.querySelector(view.getMode && view.getMode() === 'preview' ? '.markdown-preview-view' : '.cm-scroller') : null;
+		} catch (e) {
+			return null;
+		}
+	}
+
+	// Waits, a frame at a time, until the window and the note have kept their size for three frames (never longer than 450 ms: a long
+	// note draws its parts one after the other), putting the scroll back whenever the size changed on the way, then reveals. A fixed
+	// 100 ms was too little for a long note and too much for a short one.
+	settleLayout() {
+		if (this.layRaf) window.cancelAnimationFrame(this.layRaf);
+		const t0 = performance.now();
+		let last = '';
+		let still = 0;
+		let frame = 0;
+		const step = () => {
+			this.layRaf = 0;
+			if (!this.on || this.rotating) return;
+			frame++;
+			if (frame === 2) this.nudgeEditor();
+			const box = this.noteBox();
+			// The line that was at the top is put back in every frame, before that frame is drawn. A reading view that cannot do it yet
+			// (it is still working out the height of the sections above the line) is not settled, whatever its size says.
+			const busy = !this.restore();
+			// While the line is held by the section on the screen, the height above keeps changing for as long as Obsidian is measuring, and
+			// waiting for that to stop is waiting for the whole note: the size of the window is what has to be steady.
+			const sig = window.innerWidth + 'x' + window.innerHeight + '/' + (box && !this.approx ? box.scrollHeight + 'x' + box.clientHeight : '-');
+			if (this.trc && this.trc.busy !== busy) {
+				this.trc.busy = busy;
+				this.tr('settle frame ' + frame + ': ' + (busy ? 'cannot put the line back yet (layout still being worked out)' : 'line can be put back'));
+			}
+			if (sig === last) still++;
+			else {
+				still = 0;
+				last = sig;
+			}
+			if (busy) still = 0;
+			const waited = performance.now() - t0;
+			if ((still >= 3 && frame >= 4) || waited > (busy ? RGF_RENDER_WAIT : 450)) {
+				this.tr('showing the note: frame ' + frame + ', ' + Math.round(waited) + ' ms after release, ' + (still >= 3 && frame >= 4 ? 'layout steady' : 'time limit') + (busy ? ', line NOT placed yet' : ''));
+				this.restore();
+				this.fixStored();
+				this.reveal();
+				return;
+			}
+			this.layRaf = window.requestAnimationFrame(step);
+		};
+		this.layRaf = window.requestAnimationFrame(step);
+	}
+
+	reveal() {
+		if (!this.on) return;
+		const late = this.snap;
+		document.body.addClass('nm-rgf-reveal');
+		document.body.removeClass('nm-rgf-freeze');
+		window.clearTimeout(this.revealTimer);
+		this.revealTimer = window.setTimeout(() => document.body.removeClass('nm-rgf-reveal'), 300);
+		this.snap = null;
+		this.traceState('note shown');
+		window.clearTimeout(this.trcEndTimer);
+		if (this.trc) this.trcEndTimer = window.setTimeout(() => this.traceEnd('4 s after the note was shown'), 4000);
+		// The position the note was just put back to is a good one to remember. Asking the note for it now could give nothing at all (a
+		// reading view that has not finished its layout cannot say where it is), and the next turn would then have nothing to go back to.
+		if (late && Number.isFinite(late.scroll)) {
+			this.history.push({ t: Date.now(), path: late.path, mode: late.mode, scroll: late.scroll });
+			if (this.history.length > 12) this.history.shift();
+		} else this.record(true);
+		// Pictures, diagrams and formulas above the line finish loading after the note is shown and push it down. That is held in place
+		// at the moment it happens (see guard), and a long note that is still drawing gets one more look a little later as well,
+		// unless a finger or key has touched the note since (then it stays where the person put it).
+		if (late && this.s.rgfRestore !== false) {
+			const shownAt = performance.now();
+			this.startGuard(late, shownAt);
+			window.clearTimeout(this.lateTimer);
+			this.lateTimer = window.setTimeout(() => {
+				if (!this.on || this.rotating || this.touched > shownAt) return;
+				const keep = this.snap;
+				this.snap = late;
+				this.tr('late look (450 ms after shown)');
+				this.restore();
+				this.snap = keep;
+			}, 450);
+		}
+	}
+
+	// The reading view's renderer. It works out the height of the sections after a width change a few at a time, and until it has done
+	// that for the ones above the line it cannot say where the line is (getScroll gives null) or put it back (applyScroll does nothing).
+	renderer() {
+		try {
+			const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+			return view && view.getMode && view.getMode() === 'preview' && view.currentMode ? view.currentMode.renderer || null : null;
+		} catch (e) {
+			return null;
+		}
+	}
+
+	// Obsidian's own copy of the position (what it puts back after a resize and saves with the workspace).
+	fixStored() {
+		if (this.s.rgfRestore === false || !this.snap) return;
+		try {
+			const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+			if (view && view.file && view.file.path === this.snap.path && view.getMode() === this.snap.mode && 'scroll' in view) {
+				if (this.trc && view.scroll !== this.snap.scroll) this.tr("Obsidian's stored place was " + view.scroll + ', set to ' + this.snap.scroll);
+				view.scroll = this.snap.scroll;
+			}
+		} catch (e) {
+			/* the view is changing */
+		}
+	}
+
+	// For a moment after the note is shown, anything that changes its height (a picture or formula above the line loading, the layout
+	// being worked out) would carry the line with it. A ResizeObserver on the note's content runs after the layout and before the
+	// frame is drawn, so putting the line back there means the shifted frame is never seen. A finger or key on the note ends it.
+	startGuard(target, from) {
+		this.stopGuard();
+		const r = this.renderer();
+		const el = r && (r.sizerEl || r.previewEl);
+		if (!el || typeof ResizeObserver !== 'function') return;
+		const limit = () => from + (this.approx ? RGF_HELD_MS : RGF_GUARD_MS); // as long as the layout is still being worked out
+		const fix = (kind) => {
+			if (!this.on || this.rotating || this.touched > from || performance.now() > limit()) return this.stopGuard();
+			const keep = this.snap;
+			this.snap = target;
+			try {
+				if (this.trc) {
+					const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+					const cur = view && view.currentMode ? view.currentMode.getScroll() : null;
+					if (cur === null || cur === undefined || Math.abs(cur - target.scroll) > 0.25) this.tr('guard (' + kind + '): note at ' + (cur === null || cur === undefined ? 'unknown' : Number(cur).toFixed(2)) + ', should be ' + target.scroll.toFixed(2) + ' -> moved back before drawing');
+				}
+				this.restore();
+			} finally {
+				this.snap = keep;
+			}
+		};
+		try {
+			this.guardRo = new ResizeObserver(() => fix('height changed'));
+			this.guardRo.observe(el);
+		} catch (e) {
+			this.guardRo = null;
+			return;
+		}
+		// Obsidian puts a reading view back where it last stored (after a resize, once the layout is worked out). If that value is not the
+		// one the person left, the note moves without any change of height. Scroll events are handled before the frame is drawn too, so
+		// that move is undone before it can be seen.
+		const sc = r.previewEl || el.parentElement;
+		if (sc) {
+			const onSc = () => fix('scrolled');
+			sc.addEventListener('scroll', onSc, { passive: true });
+			this.guardOff = () => sc.removeEventListener('scroll', onSc);
+		}
+		const tick = () => {
+			if (!this.guardRo) return;
+			if (performance.now() > limit() + 50) return this.stopGuard();
+			this.guardTimer = window.setTimeout(tick, 250);
+		};
+		this.guardTimer = window.setTimeout(tick, 250);
+	}
+
+	stopGuard() {
+		window.clearTimeout(this.guardTimer);
+		this.guardTimer = 0;
+		if (this.guardRo) this.guardRo.disconnect();
+		this.guardRo = null;
+		if (this.guardOff) this.guardOff();
+		this.guardOff = null;
+	}
+
+	// A long note takes Obsidian seconds to work out the layout above the line after a turn (it measures the sections one after the other),
+	// and until it has, it cannot put the line back (applyScroll says no). Waiting for that kept the screen blank for seconds, and
+	// showing the note anyway showed the wrong place. The section that holds the line is already on the screen, though, and where it
+	// is on the screen is known: this puts the line where that section is, the way Obsidian does once it can (the section, then the
+	// list item inside it, then the share of the way down), and it is repeated whenever the height above changes, so the same text
+	// stays in view while the rest is worked out. Returns false when that section is not on the screen.
+	domPlace(line) {
+		try {
+			const r = this.renderer();
+			if (!r || !Array.isArray(r.sections) || !r.previewEl || !Number.isFinite(line)) {
+				this.tr('cannot hold the line by the screen: renderer ' + (r ? 'has no sections list' : 'missing'));
+				return false;
+			}
+			const pe = r.previewEl;
+			const n = Math.floor(line);
+			const a = line - n;
+			let d = 0;
+			let p = null;
+			for (const s of r.sections) {
+				if (d + s.lines <= n) {
+					d += s.lines;
+					continue;
+				}
+				p = s;
+				break;
+			}
+			if (!p || !p.shown || !p.el || !p.el.isConnected || !(p.lines > 0)) {
+				this.tr('cannot hold the line by the screen: its section ' + (!p ? 'was not found' : !p.shown ? 'is not on the screen' : 'has no layout'));
+				return false;
+			}
+			const base = pe.getBoundingClientRect().top - pe.scrollTop;
+			const top = (el) => el.getBoundingClientRect().top - base;
+			const h = p.el.offsetHeight;
+			if (!(h > 0)) {
+				this.tr('cannot hold the line by the screen: its section has no height');
+				return false;
+			}
+			const g = n - d;
+			const t0 = top(p.el);
+			let per = h / p.lines;
+			let y = null;
+			let E = 0;
+			for (const li of Array.from(p.el.querySelectorAll('li'))) {
+				const M = parseInt(li.getAttribute('data-line'));
+				if (!(M >= 0) || li.offsetParent === null) continue;
+				if (M <= g) {
+					E = M;
+					y = li;
+					per = 0;
+				} else {
+					const dl = M - E;
+					if (dl > 0) per = (top(li) - (y ? top(y) : t0)) / dl;
+					break;
+				}
+			}
+			let pos;
+			if (y) {
+				if (per === 0) per = (t0 + h - top(y)) / (p.lines - E);
+				pos = top(y) + per * (g - E + a);
+			} else pos = t0 + per * (g + a);
+			pos = Math.max(0, pos);
+			if (Math.abs(pe.scrollTop - pos) > 0.5) pe.scrollTop = pos;
+			return true;
+		} catch (e) {
+			this.tr('cannot hold the line by the screen: ' + (e && e.message));
+			return false;
+		}
+	}
+
+	// ----- trace -----
+	// Settings, Rotation fix, "Rotation trace". While it is on, each turn is recorded for about four seconds after the note is shown:
+	// what arrived and when, where the note was, what put it there, and what moved it afterwards (Obsidian or this plugin). The report
+	// has no note text and no file names, only sizes and positions.
+
+	tr(msg) {
+		const T = this.trc;
+		if (!T) return;
+		// the same message again and again (a call that keeps failing for a few frames) is one line with a count
+		if (msg === T.prevMsg && T.lines.length) {
+			T.prevN = (T.prevN || 1) + 1;
+			T.lines[T.lines.length - 1] = T.prevLine + '  (x' + T.prevN + ', last at +' + Math.round(performance.now() - T.t0) + ' ms)';
+			return;
+		}
+		if (T.lines.length >= 500) return;
+		T.prevMsg = msg;
+		T.prevN = 1;
+		T.prevLine = '+' + String(Math.round(performance.now() - T.t0)).padStart(5, ' ') + ' ms  ' + msg;
+		T.lines.push(T.prevLine);
+	}
+
+	traceState(label) {
+		if (!this.trc) return;
+		try {
+			const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+			const r = this.renderer();
+			const el = (r && r.previewEl) || this.noteBox();
+			const gs = view && view.currentMode ? view.currentMode.getScroll() : null;
+			this.tr(
+				label +
+					' | scrollTop ' +
+					(el ? Math.round(el.scrollTop) : '-') +
+					', content ' +
+					(el ? el.scrollHeight : '-') +
+					' x ' +
+					(el ? el.clientHeight : '-') +
+					', line ' +
+					(gs === null || gs === undefined ? 'unknown' : Number(gs).toFixed(2)) +
+					', Obsidian stored ' +
+					(view ? String(view.scroll) : '-')
+			);
+		} catch (e) {
+			/* nothing to report */
+		}
+	}
+
+	traceBegin() {
+		if (this.s.rgfTrace !== true) return;
+		if (this.trc) this.traceEnd('another turn began');
+		window.clearTimeout(this.trcEndTimer);
+		const T = (this.trc = { t0: performance.now(), at: new Date(), lines: [], last: '', busy: null, lastRestore: '', raf: 0 });
+		try {
+			const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+			const r = this.renderer();
+			const so = window.screen && window.screen.orientation;
+			T.head = [
+				'My Note Minimap ' + PLUGIN_VERSION + ' - rotation trace',
+				'taken ' + T.at.toString(),
+				'view: ' + (view && view.getMode ? view.getMode() : 'none') + (r && r.sections ? ', ' + r.sections.length + ' sections' : ''),
+				'screen: ' + (so ? so.type : '?') + ', ' + window.innerWidth + ' x ' + window.innerHeight + ' css px, pixel ratio ' + window.devicePixelRatio,
+				'settings: settle ' + this.settleMs() + ' ms, hide ' + (this.s.rgfHide !== false) + ', restore ' + (this.s.rgfRestore !== false),
+				'agent: ' + String(navigator.userAgent).slice(0, 120),
+				'note: a "frame" line is read at the start of a frame; a "guard" line right after it means the note was moved back before that frame was drawn',
+			];
+		} catch (e) {
+			T.head = ['My Note Minimap ' + PLUGIN_VERSION + ' - rotation trace'];
+		}
+		this.traceWrap();
+		this.traceFrame();
+	}
+
+	// Calls the reading view's renderer makes are noted with who made them: Obsidian or this plugin.
+	traceWrap() {
+		const r = this.renderer();
+		if (!r) return;
+		const self = this;
+		const names = [];
+		for (const name of ['applyScroll', 'applyScrollDelayed', 'onResize']) {
+			if (typeof r[name] !== 'function' || Object.prototype.hasOwnProperty.call(r, name)) continue;
+			const orig = r[name];
+			r[name] = function (...a) {
+				const who = self.ours ? 'plugin' : 'Obsidian';
+				const ret = orig.apply(this, a);
+				const nums = a.filter((x) => typeof x === 'number').map((x) => x.toFixed(2));
+				self.tr('renderer.' + name + '(' + nums.join(', ') + ') by ' + who + (name === 'applyScroll' ? ' -> ' + String(ret) : ''));
+				return ret;
+			};
+			names.push(name);
+		}
+		this.trcWrapped = { r, names };
+	}
+
+	traceUnwrap() {
+		const w = this.trcWrapped;
+		this.trcWrapped = null;
+		if (!w) return;
+		for (const n of w.names) delete w.r[n];
+	}
+
+	// One line each time something about the note changes between frames (what is about to be drawn).
+	traceFrame() {
+		const T = this.trc;
+		if (!T) return;
+		try {
+			const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+			const r = this.renderer();
+			const el = (r && r.previewEl) || this.noteBox();
+			const gs = view && view.currentMode ? view.currentMode.getScroll() : null;
+			const b = document.body;
+			const shown = b.classList.contains('nm-rgf-freeze') ? 'hidden' : b.classList.contains('nm-rgf-reveal') ? 'fading in' : 'shown';
+			const key = [el ? Math.round(el.scrollTop) : '-', el ? el.scrollHeight : '-', el ? el.clientHeight : '-', gs === null || gs === undefined ? 'unknown' : Number(gs).toFixed(2), view ? String(view.scroll) : '-', shown].join('|');
+			if (key !== T.last) {
+				T.last = key;
+				const q = key.split('|');
+				this.tr('frame: note ' + q[5] + ' | scrollTop ' + q[0] + ', content ' + q[1] + ' x ' + q[2] + ', line ' + q[3] + ', Obsidian stored ' + q[4]);
+			}
+		} catch (e) {
+			/* keep going */
+		}
+		T.raf = window.requestAnimationFrame(() => this.traceFrame());
+	}
+
+	traceEnd(why) {
+		const T = this.trc;
+		if (!T) return;
+		this.trc = null;
+		window.clearTimeout(this.trcEndTimer);
+		if (T.raf) window.cancelAnimationFrame(T.raf);
+		this.traceUnwrap();
+		const cut = T.lines.length >= 500 ? '\n(cut at 500 lines)' : '';
+		this.lastReport = (T.head || []).join('\n') + '\nended: ' + why + '\n\n' + T.lines.join('\n') + cut + '\n';
+		this.lastReportAt = Date.now();
 	}
 
 	nudgeEditor() {
@@ -6914,7 +7701,9 @@ class RotationFix {
 		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
 		if (!view || !view.file) return null;
 		try {
-			return { t: Date.now(), path: view.file.path, mode: view.getMode(), scroll: view.currentMode.getScroll() };
+			const scroll = view.currentMode.getScroll();
+			if (!Number.isFinite(scroll)) return null; // a reading view that is still working out its layout gives null: that is no position
+			return { t: Date.now(), path: view.file.path, mode: view.getMode(), scroll };
 		} catch (e) {
 			return null;
 		}
@@ -6922,22 +7711,60 @@ class RotationFix {
 
 	// The newest snapshot taken at least 150 ms before the turn began: anything later may already be disturbed.
 	pickSnapshot(t0) {
-		const live = this.liveSnapshot();
-		if (!live) return null;
-		const h = this.history.filter((x) => x.path === live.path && x.mode === live.mode);
+		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+		if (!view || !view.file) return null;
+		let mode = '';
+		try {
+			mode = view.getMode();
+		} catch (e) {
+			return null;
+		}
+		// What Obsidian itself last stored for this note (it is written on every scroll, with no pause between them, and when a note is
+		// opened at a saved place). Nothing has moved yet when a turn is first noticed, so this is the place the person left; the
+		// recorded positions below are only as new as their last 80 ms pause.
+		if (Number.isFinite(view.scroll)) return { t: Date.now(), path: view.file.path, mode, scroll: view.scroll };
+		const h = this.history.filter((x) => x.path === view.file.path && x.mode === mode);
 		for (let i = h.length - 1; i >= 0; i--) if (h[i].t <= t0 - 150) return h[i];
-		return h.length ? h[0] : live;
+		if (h.length) return h[0];
+		return this.liveSnapshot();
 	}
 
+	// Puts the line back. Returns false while that is not possible yet (a reading view still working out its layout), true otherwise.
 	restore() {
-		if (this.s.rgfRestore === false || !this.snap) return;
+		if (this.s.rgfRestore === false || !this.snap) return true;
 		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-		if (!view || !view.file || view.file.path !== this.snap.path || view.getMode() !== this.snap.mode) return;
+		if (!view || !view.file || view.file.path !== this.snap.path || view.getMode() !== this.snap.mode) return true;
 		try {
 			const cur = view.currentMode.getScroll();
-			if (Math.abs(cur - this.snap.scroll) > 0.25) view.currentMode.applyScroll(this.snap.scroll);
+			if (cur !== null && cur !== undefined && Math.abs(cur - this.snap.scroll) <= 0.25) {
+				this.fixStored();
+				return true;
+			}
+			const r = this.renderer();
+			let ok = true;
+			this.ours = true;
+			try {
+				if (r && typeof r.applyScroll === 'function') ok = r.applyScroll(this.snap.scroll) !== false; // it says whether it could
+				else view.currentMode.applyScroll(this.snap.scroll);
+			} finally {
+				this.ours = false;
+			}
+			this.approx = false;
+			if (!ok && r && this.domPlace(this.snap.scroll)) {
+				ok = true; // held in place by the section that is on the screen; Obsidian's exact placing follows once its layout is done
+				this.approx = true;
+			}
+			if (this.trc) {
+				const sig = String(cur) + '>' + this.snap.scroll + ':' + ok + (this.approx ? ':held' : '');
+				if (this.trc.lastRestore !== sig) {
+					this.trc.lastRestore = sig;
+					this.tr('putting the line back: now ' + (cur === null || cur === undefined ? 'unknown' : Number(cur).toFixed(2)) + ', target ' + this.snap.scroll.toFixed(2) + ', ' + (ok ? 'done' : 'could not yet'));
+				}
+			}
+			this.fixStored();
+			return ok;
 		} catch (e) {
-			/* the view is changing */
+			return true; // the view is changing
 		}
 	}
 }
@@ -9951,8 +10778,9 @@ class NoteMinimapPlugin extends Plugin {
 		if (st.findRaf) cancelAnimationFrame(st.findRaf);
 		if (st.findRaf2) cancelAnimationFrame(st.findRaf2);
 		if (st.kbRaf) cancelAnimationFrame(st.kbRaf);
+		if (st.twRaf) cancelAnimationFrame(st.twRaf);
 		if (st.findRetry) clearTimeout(st.findRetry);
-		st.findRaf = st.findRaf2 = st.kbRaf = st.findRetry = 0;
+		st.findRaf = st.findRaf2 = st.kbRaf = st.twRaf = st.findRetry = 0;
 		if (st.pageTimer) clearTimeout(st.pageTimer);
 		if (st.pageClearTimer) clearTimeout(st.pageClearTimer);
 		if (st.tlRetryT) clearTimeout(st.tlRetryT);
@@ -12230,25 +13058,44 @@ class NoteMinimapPlugin extends Plugin {
 	// where it is. Scrollbar style only (the minimap would redraw its whole picture every frame).
 	kbGlide(st, delta) {
 		if (!st.el.classList.contains('nm-scrollbar') || this.reducedMotion()) return;
-		const from = (st.kbHold || 0) + delta;
-		if (st.kbRaf) cancelAnimationFrame(st.kbRaf);
 		const fn = this.kbEase || (this.kbEase = cubicBezier(0.2, 0.8, 0.2, 1));
-		const t0 = performance.now();
-		const ms = 280;
 		st.pageGeo = null; // the page circle reads the strip's place afresh while it moves
+		st.kbTw = { from: (st.kbHold || 0) + delta, t0: performance.now(), ms: 280, fn };
+		this.runTweens(st);
+	}
+
+	// The strip's two walks (the keyboard's, see kbGlide, and the Find bar's, see findTween) share one step per frame. Closing Find with
+	// the keyboard up starts both at once, and each used to measure the strip and draw it on its own, twice every frame.
+	runTweens(st) {
+		if (st.twRaf) cancelAnimationFrame(st.twRaf);
+		st.twRaf = 0;
 		const step = () => {
-			st.kbRaf = 0;
+			st.twRaf = 0;
 			if (st.dead) return;
+			const now = performance.now();
+			let more = false;
+			const k = st.kbTw;
+			if (k) {
+				const u = Math.min(1, (now - k.t0) / k.ms);
+				st.kbHold = u >= 1 ? 0 : k.from * (1 - k.fn(u));
+				if (st.kbHold) st.el.style.setProperty('--nm-kb', st.kbHold + 'px');
+				else st.el.style.removeProperty('--nm-kb');
+				if (u >= 1) st.kbTw = null;
+				else more = true;
+			}
+			const f = st.fdTw;
+			if (f) {
+				const u = Math.min(1, (now - f.t0) / f.ms);
+				this.applyFind(st, u >= 1 ? f.to : f.from + (f.to - f.from) * f.fn(u));
+				if (u >= 1) st.fdTw = null;
+				else more = true;
+			}
 			st.pageVDirty = true;
-			const u = Math.min(1, (performance.now() - t0) / ms);
-			st.kbHold = u >= 1 ? 0 : from * (1 - fn(u));
-			if (st.kbHold) st.el.style.setProperty('--nm-kb', st.kbHold + 'px');
-			else st.el.style.removeProperty('--nm-kb');
 			st.mx = null;
 			st.rect = null;
 			st.cvDirty = true;
 			this.updateViewport(st);
-			if (u < 1) st.kbRaf = requestAnimationFrame(step);
+			if (more) st.twRaf = requestAnimationFrame(step);
 		};
 		step();
 	}
@@ -12272,8 +13119,7 @@ class NoteMinimapPlugin extends Plugin {
 	}
 
 	findTween(st, to, flip) {
-		if (st.findRaf2) cancelAnimationFrame(st.findRaf2);
-		st.findRaf2 = 0;
+		st.fdTw = null;
 		const from = st.findApplied != null ? st.findApplied : 0;
 		if (!flip || !flip.fn || from === to || this.reducedMotion()) {
 			this.applyFind(st, to);
@@ -12281,21 +13127,9 @@ class NoteMinimapPlugin extends Plugin {
 			st.pageVDirty = true;
 			return;
 		}
-		const t0 = performance.now();
 		st.pageGeo = null; // the page circle reads the strip's place afresh while it moves
-		const step = () => {
-			st.findRaf2 = 0;
-			if (st.dead) return;
-			st.pageVDirty = true;
-			const u = Math.min(1, (performance.now() - t0) / flip.ms);
-			this.applyFind(st, u >= 1 ? to : from + (to - from) * flip.fn(u));
-			st.mx = null;
-			st.rect = null;
-			st.cvDirty = true;
-			this.updateViewport(st);
-			if (u < 1) st.findRaf2 = requestAnimationFrame(step);
-		};
-		step();
+		st.fdTw = { from, to, t0: performance.now(), ms: flip.ms, fn: flip.fn };
+		this.runTweens(st);
 	}
 
 	// Resizes arrive in bursts (the keyboard sliding up, the Find bar opening). Measuring layout inside each one made every step
@@ -12625,7 +13459,7 @@ class RefreshRateModal extends Modal {
 		});
 		new Setting(box)
 			.setName('Full screen experience')
-			.setDesc('Experimental. You can turn it off any time under Settings → My Note Minimap → Experimental → Full Screen Guard.')
+			.setDesc('Experimental. Turn it off any time under Experimental → Full Screen Guard.')
 			.addToggle((t) =>
 				t.setValue(p.settings.fsgEnabled === true).onChange(async (v) => {
 					p.settings.fsgEnabled = v;
@@ -12654,7 +13488,7 @@ class RefreshRateModal extends Modal {
 		this.sliderRow = tab.withReset(
 			new Setting(inner)
 				.setName('Keep at least this much space clear (px)')
-				.setDesc('If the notes or the bars are not yet clear of the camera cutout, raise this until they are. 0 means no minimum of your own.')
+				.setDesc('Raise this if notes or bars still touch the camera cutout. 0 = no minimum of your own.')
 				.addSlider((sl) => {
 					comps.fsgPadding = sl;
 					const apply = async (v) => {
@@ -13486,7 +14320,7 @@ class MinimapSettingTab extends PluginSettingTab {
 
 		new Setting(box)
 			.setName('Ignored extensions')
-			.setDesc('Comma-separated file types to leave out of the Attachments view, for example: canvas, base')
+			.setDesc('File types to leave out, separated by commas. Example: canvas, base')
 			.addText((t) =>
 				t.setValue(s.attIgnored || '').onChange((v) => {
 					s.attIgnored = v;
@@ -13498,7 +14332,7 @@ class MinimapSettingTab extends PluginSettingTab {
 
 		new Setting(box)
 			.setName('Hide attachments in the Files explorer')
-			.setDesc('Attachments only show up in the Attachments view. Types listed under \u201cIgnored extensions\u201d stay visible in Files.')
+			.setDesc('Attachments appear only in the Attachments view. Types under \u201cIgnored extensions\u201d stay in Files.')
 			.addToggle((t) =>
 				t.setValue(s.attHideInExplorer !== false).onChange((v) => {
 					s.attHideInExplorer = v;
@@ -13788,7 +14622,7 @@ class MinimapSettingTab extends PluginSettingTab {
 			);
 		new Setting(containerEl)
 			.setName('Keep bookmarks of deleted notes')
-			.setDesc('When you delete a note, its bookmarks are hidden for this long and come back if a note with the same name returns.')
+			.setDesc('How long a deleted note\'s bookmarks stay hidden. They return if a note with the same name comes back.')
 			.addDropdown((d) => {
 				const opts = [[0, 'Remove at once'], [1, '1 day'], [3, '3 days'], [7, '7 days'], [14, '14 days'], [30, '30 days']];
 				const cur = Number(p.settings.bookmarkKeepDays);
@@ -14046,7 +14880,7 @@ class MinimapSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('Animate top and bottom bars')
-			.setDesc("Slides the header and bottom bar away while you scroll. With Obsidian's Native interface on, Android draws the bar and the header's buttons and Obsidian slides the header itself, so the speed and style here do not apply to them.")
+			.setDesc("Slides the header and bottom bar away as you scroll. With Native interface on, Android draws the bar and header buttons and Obsidian moves the header, so speed and style don't apply to them.")
 			.addToggle((t) =>
 				t.setValue(p.settings.animateBars).onChange(async (v) => {
 					p.settings.animateBars = v;
@@ -14079,12 +14913,21 @@ class MinimapSettingTab extends PluginSettingTab {
 		if (Platform.isMobile) {
 			new Setting(containerEl)
 				.setName('Classic header buttons (Native interface)')
-				.setDesc("With Obsidian's Native interface on, show the header's buttons as they were before it: the plugin's buttons, the Reading/Editing button, then the three dots, with no right-sidebar button.")
+				.setDesc("Native interface only. Shows header buttons in the old order: plugin buttons, Reading/Editing, three dots. No right-sidebar button.")
 				.addToggle((t) =>
 					t.setValue(p.settings.nativeHdrClassic === true).onChange(async (v) => {
 						p.settings.nativeHdrClassic = v;
 						await p.saveSettings();
 						if (p.nativeHeader) p.nativeHeader.poke();
+					})
+				);
+			new Setting(containerEl)
+				.setName('Keep long menus between the bars (Native interface)')
+				.setDesc('A menu too tall to fit between the status bar and the bottom bar opens as Obsidian\'s scrolling pop-up instead of Android\'s, so it never covers either bar.')
+				.addToggle((t) =>
+					t.setValue(p.settings.menuKeepBars !== false).onChange(async (v) => {
+						p.settings.menuKeepBars = v;
+						await p.saveSettings();
 					})
 				);
 			slider(
@@ -14114,7 +14957,7 @@ class MinimapSettingTab extends PluginSettingTab {
 		const taOn = p.settings.taOn === true;
 		new Setting(containerEl)
 			.setName('Arrows switch tabs')
-			.setDesc('Phone and tablet only. The bottom bar arrows switch tabs. Without it, a pop-up still says which tab you are on.')
+			.setDesc('Phone and tablet only. The bottom bar arrows switch tabs. When off, a pop-up still shows which tab you are on.')
 			.addToggle((t) =>
 				t.setValue(taOn).onChange(async (v) => {
 					p.settings.taOn = v;
@@ -14156,7 +14999,7 @@ class MinimapSettingTab extends PluginSettingTab {
 				);
 			new Setting(taFold.inner)
 				.setName('Tab button')
-				.setDesc('What the number on the tab button shows: the tab you are on, or the tab out of the total.')
+				.setDesc('The tab button\'s number: your tab, or your tab out of the total.')
 				.addDropdown((d) =>
 					d
 						.addOption('current', 'Current tab number')
@@ -14278,7 +15121,62 @@ class MinimapSettingTab extends PluginSettingTab {
 						await p.saveSettings();
 					})
 				);
-			slider('Settle delay (ms)', 'Wait time before the layout is released, in ms. Raise it if glitches remain.', 'rgfSettleMs', 80, 400, 20, undefined, rgfFold.inner);
+			slider('Settle delay (ms)', 'How long the screen size must stay unchanged before the layout is released, in ms. Raise it if glitches remain.', 'rgfSettleMs', 80, 400, 20, undefined, rgfFold.inner);
+			// For troubleshooting: records each turn so a report can be copied and sent (no note text, no file names).
+			const rf = p.rotationFix;
+			const status = () => {
+				if (!rf || !rf.lastReport) return 'No report yet. Turn the trace on, rotate the phone, wait a few seconds, then come back here.';
+				const n = rf.lastReport.split('\n').length;
+				return 'Last report: ' + n + ' lines, taken ' + new Date(rf.lastReportAt).toLocaleTimeString() + '.';
+			};
+			new Setting(rgfFold.inner)
+				.setName('Rotation trace')
+				.setDesc('For troubleshooting. Records each turn for a few seconds: sizes, where the note was and what moved it. Has no note text or file names.')
+				.addToggle((t) =>
+					t.setValue(p.settings.rgfTrace === true).onChange(async (v) => {
+						p.settings.rgfTrace = v;
+						if (!v && rf) rf.traceEnd('trace turned off');
+						await p.saveSettings();
+					})
+				);
+			let box = null;
+			const rep = new Setting(rgfFold.inner).setName('Trace report').setDesc(status());
+			rep.addButton((b) =>
+				b.setButtonText('Copy').onClick(async () => {
+					if (rf && rf.trc) rf.traceEnd('copied while recording');
+					const text = rf ? rf.lastReport : '';
+					if (!text) {
+						new Notice('No report yet. Turn the trace on and rotate the phone.');
+						return;
+					}
+					try {
+						await navigator.clipboard.writeText(text);
+						new Notice('Report copied.');
+					} catch (e) {
+						// no clipboard here: show the text to select and copy by hand
+						if (box) box.remove();
+						box = rgfFold.inner.createEl('textarea', { cls: 'nm-trace-box' });
+						box.value = text;
+						box.readOnly = true;
+						box.rows = 10;
+						box.style.width = '100%';
+						box.select();
+						new Notice('Select all in the box below and copy it.');
+					}
+					rep.setDesc(status());
+				})
+			);
+			rep.addButton((b) =>
+				b.setButtonText('Clear').onClick(() => {
+					if (rf) {
+						rf.lastReport = '';
+						rf.lastReportAt = 0;
+					}
+					if (box) box.remove();
+					box = null;
+					rep.setDesc(status());
+				})
+			);
 		}
 
 		new Setting(containerEl).setName('Performance').setHeading();
@@ -15050,6 +15948,7 @@ NoteMinimapPlugin.TabArrows = TabArrows;
 NoteMinimapPlugin.TabIndicator = TabIndicator;
 NoteMinimapPlugin.NativeNav = NativeNav;
 NoteMinimapPlugin.MenuFit = MenuFit;
+NoteMinimapPlugin.RotationFix = RotationFix;
 NoteMinimapPlugin.NativeHeader = NativeHeader;
 NoteMinimapPlugin.SearchFind = SearchFind;
 NoteMinimapPlugin.FindStyle = FindStyle;

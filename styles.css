@@ -1851,12 +1851,12 @@ body {
 
 /* While two fingers are zooming a note (the script adds nm-pinching to the body), nothing of the plugin's animates: the note is
    re-laid-out on every step, and a fade or slide running beside it competes for the same frames. */
-body.nm-pinching .note-minimap,
-body.nm-pinching .note-minimap *,
-body.nm-pinching .nm-page,
-body.nm-pinching .nm-page * {
-	transition: none !important;
-	animation: none !important;
+body.nm-pinching.nm-pinching.nm-pinching .note-minimap,
+body.nm-pinching.nm-pinching.nm-pinching .note-minimap *,
+body.nm-pinching.nm-pinching.nm-pinching .nm-page,
+body.nm-pinching.nm-pinching.nm-pinching .nm-page * {
+	transition: none;
+	animation: none;
 }
 
 /* The percent shown while zooming. */
@@ -2075,7 +2075,7 @@ body.nm-rgf-freeze.nm-rgf-freeze .mobile-toolbar {
 body.nm-rgf-reveal .workspace,
 body.nm-rgf-reveal .mobile-navbar,
 body.nm-rgf-reveal .mobile-toolbar {
-	transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+	transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 @media (prefers-reduced-motion: reduce) {
 	body.nm-rgf-reveal .workspace,
@@ -2546,9 +2546,9 @@ body.is-mobile .nm-att-row {
 
 /* ---- Lists: the highlight of a row inside a folder (or under a heading) leaves room for the line beside it ----
    Obsidian pulls every row that sits inside another one, in every list it draws with its scroller (Files, Outline, Bookmarks, Tags ...),
-   back to the left edge of the list: an inline margin of minus one level per parent, `!important`, with the same amount of padding to keep
+   back to the left edge of the list: an inline margin of minus one level per parent, marked as important, with the same amount of padding to keep
    the text where it is, so that the highlight is as wide as the list. That puts the highlight over the vertical lines of the parents.
-   A style sheet cannot undo an inline !important, so the row is cut back instead: only what is inside the row's own place is shown (one
+   A style sheet cannot undo an inline important margin, so the row is cut back instead: only what is inside the row's own place is shown (one
    level is the margin, the line and the padding of a list of children, the same three values Obsidian lays them out with; a line is never
    drawn thinner than 1 px, whatever its variable says, so that is the least it is given), with the corner the list has. The rows to cut
    are the ones Obsidian pulled back (the marked inline margin), and how many levels it pulled them is the number of lists of children
@@ -2719,7 +2719,7 @@ body.nm-find-bars-up.is-mobile .document-search-container {
 }
 
 /* The field's own count and X: the count stays out from under the X, and the mode button's room on the left is Obsidian's. */
-.is-phone .document-search-container.nm-find-sr .nm-find-field:has(> .document-search-mode-button) input {
+.is-phone .document-search-container.nm-find-sr .nm-find-field.nm-find-hasmode input {
 	padding-inline-start: calc(var(--search-icon-size, 18px) * 2 + var(--size-4-2));
 }
 
@@ -2895,38 +2895,28 @@ body.nm-find-bars-up.is-mobile .document-search-container {
 
 /* The matches inside tables and code blocks that scroll sideways are marked by the browser itself (see paintNative in the script),
    so they move with the text. The same colours as the boxes; a browser mark has no rounded corners, ring or pop, so the current
-   match is told apart by a stronger fill and a thicker line. */
+   match is told apart by a stronger fill and a line under it. */
 @supports selector(::highlight(x)) {
-	/* (The browser's mark is the fallback for a match whose box inside the block did not end up on its text. Its line is told not to
-	   skip the letters that go below it, which broke the line under g, p, y.) */
-	::highlight(nm-find-tbl),
-	::highlight(nm-find-tbl-active) {
-		text-decoration-skip-ink: none;
-	}
-
+	/* (The browser's mark is the fallback for a match whose box inside the block did not end up on its text.) */
 	::highlight(nm-find-tbl) {
 		background-color: rgba(255, 196, 0, 0.35);
-		text-decoration: underline;
-		text-decoration-color: rgba(255, 196, 0, 0.9);
-		text-decoration-thickness: 2px;
+		text-decoration: underline rgba(255, 196, 0, 0.9) 2px;
 	}
 
 	::highlight(nm-find-tbl-active) {
 		background-color: rgba(255, 196, 0, 0.6);
-		text-decoration: underline;
-		text-decoration-color: rgb(255, 196, 0);
-		text-decoration-thickness: 3px;
+		text-decoration: underline rgb(255, 196, 0) 3px;
 	}
 
 	@supports (color: color-mix(in srgb, red 50%, transparent)) {
 		::highlight(nm-find-tbl) {
 			background-color: color-mix(in srgb, var(--interactive-accent) 30%, transparent);
-			text-decoration-color: var(--interactive-accent);
+			text-decoration: underline var(--interactive-accent) 2px;
 		}
 
 		::highlight(nm-find-tbl-active) {
 			background-color: color-mix(in srgb, var(--interactive-accent) 60%, transparent);
-			text-decoration-color: var(--interactive-accent);
+			text-decoration: underline var(--interactive-accent) 3px;
 		}
 	}
 }
@@ -3334,4 +3324,74 @@ body.nm-find-look .nm-find-leaving span.cm-highlight.obsidian-search-match-highl
 	.mobile-navbar-action.nm-bm-pressing .clickable-icon {
 		animation: none;
 	}
+}
+
+/* A menu that Android would have drawn but is shown by Obsidian instead (it was too tall for the space between the bars: see MenuFit)
+   is dressed like Android's: one flat list with 48px rows, thin dividers between the groups, and the theme's own colours. */
+.menu.nm-menu-native {
+	border-radius: 16px;
+	min-width: min(208px, 100%);
+	color: var(--text-normal);
+	background-color: color-mix(in srgb, var(--background-primary) 94%, var(--text-normal));
+	-webkit-backdrop-filter: none;
+	backdrop-filter: none;
+}
+
+.menu.nm-menu-native .menu-scroll {
+	padding: 4px 0;
+}
+
+.is-phone .menu.nm-menu-native .menu-group {
+	background: none;
+	border-radius: 0;
+	padding: 0;
+	margin: 0;
+}
+
+.is-phone .menu.nm-menu-native .menu-item:not(.is-label),
+.is-phone .menu.nm-menu-native .menu-item {
+	box-sizing: border-box;
+	height: 48px;
+	padding: 0 16px;
+	gap: 13px;
+	font-size: 16px;
+	border-radius: 0;
+	background-color: transparent;
+}
+
+.is-phone .menu.nm-menu-native .menu-item:not(.is-label).mobile-tap:not(.is-disabled) {
+	background-color: var(--background-modifier-hover);
+}
+
+.is-phone .menu.nm-menu-native .menu-group .menu-item:not(.is-label)::after {
+	display: none;
+}
+
+.is-phone .menu.nm-menu-native .menu-separator {
+	height: 1px;
+	margin: 8px 0;
+	border: 0;
+	background-color: color-mix(in srgb, var(--background-primary) 80%, var(--text-normal));
+}
+
+.is-phone .menu.nm-menu-native .menu-item-icon {
+	flex: 0 0 24px;
+	width: 24px;
+	height: 24px;
+	align-items: center;
+	justify-content: center;
+}
+
+.is-phone .menu.nm-menu-native .menu-item:not(.is-warning):not(.is-disabled) .menu-item-icon {
+	color: var(--text-normal);
+}
+
+.is-phone .menu.nm-menu-native .menu-item-icon .svg-icon {
+	width: 22px;
+	height: 22px;
+}
+
+/* The copy of a closing menu that fades out (see MenuFit.closeAnim) is only to look at. */
+.menu.nm-menu-ghost {
+	pointer-events: none;
 }
