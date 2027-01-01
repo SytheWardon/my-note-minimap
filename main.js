@@ -28,7 +28,7 @@ const UPDATE_EVERY_MS = 24 * 60 * 60 * 1000; // the automatic check runs at most
 // The version of this code. It travels inside main.js, so it is always the version that is actually running (Obsidian
 // only reads manifest.json at start-up, and reading it from disk ourselves caused a hitch). Keep it equal to the
 // version in manifest.json; the release workflow refuses to publish if they differ.
-const PLUGIN_VERSION = '11.2.32';
+const PLUGIN_VERSION = '11.2.38';
 
 // The oldest Obsidian this version works with. It is built for Obsidian 1.16's bars (floating header, native bottom bar,
 // the new Find bar); on an older one the plugin does nothing but say so. Keep it equal to minAppVersion in manifest.json.
@@ -4440,7 +4440,52 @@ class OutlineSearch {
 				it.box.animate([{ translate: '0' }, { translate: '-4px' }, { translate: '4px' }, { translate: '-2px' }, { translate: '0' }], { duration: 280, easing: 'ease-out' });
 			}
 		}
+		this.fixMarks(it);
 		this.syncEmpty(it, none && open, it.evalQ); // the message names the text the list was worked out for, not one still being typed
+	}
+
+	// Obsidian marks the matched words of a heading with the offsets found in the heading's raw text, but shows the heading with its
+	// markup taken out ($ signs of a formula, link brackets, emphasis stars). Every piece of markup before the match moves the mark
+	// that many letters to the right ("line" marked as "ne j" in a heading with a formula in front of it). The match is therefore
+	// worked out again against the text that is shown, with the very query object the Outline filters with, and the marks are
+	// redrawn only where they differ (so this does nothing when Obsidian got them right, and never loops).
+	fixMarks(it) {
+		try {
+			const sq = it.view && it.view.searchQuery;
+			if (!sq || !sq.query || typeof sq.matchContent !== 'function') return;
+			const root = it.view.contentEl;
+			if (!root) return;
+			for (const el of root.querySelectorAll('.tree-item-inner.is-match')) {
+				const text = el.textContent || '';
+				const res = sq.matchContent(text);
+				const want = res && Array.isArray(res.content) ? res.content : [];
+				const have = [];
+				let pos = 0;
+				for (const n of Array.from(el.childNodes)) {
+					const len = (n.textContent || '').length;
+					if (n.nodeType === 1 && n.classList.contains('suggestion-highlight')) have.push([pos, pos + len]);
+					pos += len;
+				}
+				if (have.length === want.length && have.every((h, i) => h[0] === want[i][0] && h[1] === want[i][1])) continue;
+				while (el.firstChild) el.removeChild(el.firstChild);
+				let at = 0;
+				for (const [st, en] of want) {
+					const s0 = Math.max(at, Math.min(st, text.length));
+					const e0 = Math.max(s0, Math.min(en, text.length));
+					if (s0 > at) el.appendChild(document.createTextNode(text.substring(at, s0)));
+					if (e0 > s0) {
+						const sp = document.createElement('span');
+						sp.className = 'suggestion-highlight';
+						sp.textContent = text.substring(s0, e0);
+						el.appendChild(sp);
+					}
+					at = e0;
+				}
+				if (at < text.length) el.appendChild(document.createTextNode(text.substring(at)));
+			}
+		} catch (e) {
+			/* Obsidian's own marks stay */
+		}
 	}
 
 	// Rows rise into place the moment they appear (a row drawn in the list, or a filtered-out row shown again), in the very frame they
@@ -4450,6 +4495,7 @@ class OutlineSearch {
 	// wrongly. (A single motion, never a loop.)
 	onRows(it, recs) {
 		if (it.dead) return;
+		this.fixMarks(it);
 		// Rows drawn before the filter has landed are those of the text before (the list is only redrawn): they neither rise nor move
 		// the list, so nothing is shown twice.
 		if (!this.landed(it)) return;
@@ -7044,6 +7090,7 @@ class NoteZoom {
 //      it is shown, unless it has been touched), and the workspace fades back in as soon as the layout has stopped changing.
 // Keyboard resizes (same orientation) pass straight through untouched. Phone and tablet only.
 const RGF_FLAG = '__nmRotationRelease';
+const NM_RECHECK_MS = [40, 100, 200, 400, 700, 1200, 2000, 3500]; // when an unfinished note on the screen is looked at again (ms after the last look)
 const RGF_HELD_MS = 30000; // a very long note: how long the line is held while Obsidian is still measuring it (ms)
 const RGF_GUARD_MS = 2500; // how long after the note is shown a change in its height is kept from moving the line (ms)
 const RGF_RENDER_WAIT = 1500; // the longest a long note may be held back while it works out its layout (ms)
@@ -7081,8 +7128,9 @@ class RotationFix {
 		this.trcWrapped = null;
 		this.trcEndTimer = 0;
 		this.ours = false; // true while the plugin itself moves the note (the trace says who moved it)
-		this.lastReport = '';
+		this.lastReport = ''; // the last few turns, newest first
 		this.lastReportAt = 0;
+		this.reports = [];
 	}
 
 	get s() {
@@ -7423,6 +7471,7 @@ class RotationFix {
 				if (this.trc) {
 					const view = this.app.workspace.getActiveViewOfType(MarkdownView);
 					const cur = view && view.currentMode ? view.currentMode.getScroll() : null;
+					if (cur === null || cur === undefined || Math.abs(cur - target.scroll) > 0.25) this.trc.fixes = (this.trc.fixes || 0) + 1;
 					if (cur === null || cur === undefined || Math.abs(cur - target.scroll) > 0.25) this.tr('guard (' + kind + '): note at ' + (cur === null || cur === undefined ? 'unknown' : Number(cur).toFixed(2)) + ', should be ' + target.scroll.toFixed(2) + ' -> moved back before drawing');
 				}
 				this.restore();
@@ -7463,6 +7512,15 @@ class RotationFix {
 		this.guardOff = null;
 	}
 
+	// Sets the reading view's scroll position the way Obsidian's own applyScroll does: the scroll event that follows is then not taken
+	// for the person scrolling (it would store a position and move the minimap).
+	setTop(r, y) {
+		const pe = r.previewEl;
+		const before = pe.scrollTop;
+		pe.scrollTop = y;
+		if (pe.scrollTop !== before) r.scrolling = true;
+	}
+
 	// A long note takes Obsidian seconds to work out the layout above the line after a turn (it measures the sections one after the other),
 	// and until it has, it cannot put the line back (applyScroll says no). Waiting for that kept the screen blank for seconds, and
 	// showing the note anyway showed the wrong place. The section that holds the line is already on the screen, though, and where it
@@ -7489,9 +7547,27 @@ class RotationFix {
 				p = s;
 				break;
 			}
-			if (!p || !p.shown || !p.el || !p.el.isConnected || !(p.lines > 0)) {
-				this.tr('cannot hold the line by the screen: its section ' + (!p ? 'was not found' : !p.shown ? 'is not on the screen' : 'has no layout'));
+			if (!p || !p.shown || !p.el || !(p.lines > 0)) {
+				this.tr('cannot hold the line by the screen: its section ' + (!p ? 'was not found' : !p.shown ? 'is folded away' : 'has no element'));
 				return false;
+			}
+			if (!p.el.isConnected) {
+				// Obsidian keeps only the sections near the screen on the page. After a turn the one that holds the line can be far from
+				// where the screen is (the heights above it are being worked out), so it is not on the page. Obsidian is asked to scroll to
+				// the section (its own way of putting a section on the screen) and to attach the sections around that place; the line is
+				// then placed inside it, in this same call when that worked.
+				if (typeof r.getSectionTop !== 'function') {
+					this.tr('cannot hold the line by the screen: its section is not on the page and Obsidian cannot place a section');
+					return false;
+				}
+				const y0 = r.getSectionTop(p);
+				if (!(y0 >= 0)) return false;
+				if (Math.abs(pe.scrollTop - y0) > 0.5) this.setTop(r, y0);
+				if (typeof r.updateVirtualDisplay === 'function') r.updateVirtualDisplay();
+				if (!p.el.isConnected) {
+					this.tr('cannot hold the line by the screen: its section is still not on the page after scrolling to it');
+					return false;
+				}
 			}
 			const base = pe.getBoundingClientRect().top - pe.scrollTop;
 			const top = (el) => el.getBoundingClientRect().top - base;
@@ -7524,7 +7600,7 @@ class RotationFix {
 				pos = top(y) + per * (g - E + a);
 			} else pos = t0 + per * (g + a);
 			pos = Math.max(0, pos);
-			if (Math.abs(pe.scrollTop - pos) > 0.5) pe.scrollTop = pos;
+			if (Math.abs(pe.scrollTop - pos) > 0.5) this.setTop(r, pos);
 			return true;
 		} catch (e) {
 			this.tr('cannot hold the line by the screen: ' + (e && e.message));
@@ -7662,7 +7738,11 @@ class RotationFix {
 		if (T.raf) window.cancelAnimationFrame(T.raf);
 		this.traceUnwrap();
 		const cut = T.lines.length >= 500 ? '\n(cut at 500 lines)' : '';
-		this.lastReport = (T.head || []).join('\n') + '\nended: ' + why + '\n\n' + T.lines.join('\n') + cut + '\n';
+		// the last five turns are kept, newest first, so a turn that glitched can still be copied after others
+		const text = (T.head || []).join('\n') + '\nended: ' + why + '\ncorrections made after the note was shown: ' + (T.fixes || 0) + '\n\n' + T.lines.join('\n') + cut + '\n';
+		this.reports.unshift(text);
+		if (this.reports.length > 5) this.reports.pop();
+		this.lastReport = this.reports.map((t, i) => '===== turn ' + (i + 1) + ' of ' + this.reports.length + ' (1 = the latest) =====\n' + t).join('\n');
 		this.lastReportAt = Date.now();
 	}
 
@@ -8798,6 +8878,7 @@ class NoteMinimapPlugin extends Plugin {
 	// Workspace events, setting changes and resizes all land here: one refresh runs per tick,
 	// however many of them fire together (a slider drag used to refresh on every pixel).
 	queueRefresh() {
+		this._recheckN = 0; // something happened (a tab switch, a layout change, a file opening): the checks after it start afresh
 		if (this._refreshQueued) return;
 		this._refreshQueued = true;
 		queueMicrotask(() => {
@@ -10188,6 +10269,16 @@ class NoteMinimapPlugin extends Plugin {
 			return;
 		}
 		for (const view of live) {
+			const old = this.buttons.get(view);
+			if (old && !this.buttonOk(view, old)) {
+				// Obsidian rebuilt the header after the button was added: ours is gone from it
+				try {
+					old.remove();
+				} catch (e) {
+					/* already gone */
+				}
+				this.buttons.delete(view);
+			}
 			if (!this.buttons.has(view)) {
 				const btn = view.addAction('hand', 'Scrollbar touch', () => this.toggleTouch());
 				this.bindLongPress(btn);
@@ -10203,6 +10294,19 @@ class NoteMinimapPlugin extends Plugin {
 			}
 		}
 		this.refreshButtons();
+	}
+
+	// Is the button still in the header (and, with the Native interface, in the group Android draws the header from)?
+	buttonOk(view, btn) {
+		if (!btn.isConnected) return false;
+		const ut = btn._nmUt;
+		if (!ut) return true;
+		try {
+			const group = view.headerButtons;
+			return !!group && Array.isArray(group.buttons) ? group.buttons.includes(ut) : true;
+		} catch (e) {
+			return true;
+		}
 	}
 
 	// Obsidian 1.16's Native interface: Android draws the header's buttons itself, as copies of ours, and hands a long
@@ -10463,6 +10567,45 @@ class NoteMinimapPlugin extends Plugin {
 			if (!live.has(view)) this.detach(view);
 		}
 		this.syncButtons(live);
+		if (this.unfinished(live)) this.scheduleRecheck();
+	}
+
+	// A note that has just been switched to is not always ready when the event arrives: Obsidian can hand over the view before the note
+	// is loaded (no file yet), before its text is drawn (no scroller yet), or rebuild the header after the button was added. Nothing
+	// tells the plugin when that is done, so a note on the screen that is missing its strip or its button is looked at again a few
+	// times, at growing intervals, until it is complete.
+	unfinished(live) {
+		try {
+			const s = this.settings;
+			for (const view of live) {
+				const el = view.containerEl;
+				if (!el || el.offsetParent === null) continue; // not on the screen: nothing to see
+				if (!view.file) return true; // still loading
+				if (this.isExcluded(view.file.path)) continue;
+				const st = this.states.get(view);
+				if (!st) return true;
+				if (!st.scroller || !st.scroller.isConnected) return true;
+				if (!s.hideScrollbar && s.style === 'scrollbar' && st.vpEl.style.display === 'none') return true;
+				if (s.touchButton) {
+					const btn = this.buttons.get(view);
+					if (!btn || !this.buttonOk(view, btn)) return true;
+				}
+			}
+		} catch (e) {
+			/* nothing to wait for */
+		}
+		return false;
+	}
+
+	scheduleRecheck() {
+		if (this._recheckT || this._unloaded) return;
+		const n = (this._recheckN = (this._recheckN || 0) + 1);
+		const delay = NM_RECHECK_MS[n - 1];
+		if (delay === undefined) return; // gave up: the next event starts it again
+		this._recheckT = window.setTimeout(() => {
+			this._recheckT = 0;
+			if (!this._unloaded) this.refreshAll();
+		}, delay);
 	}
 
 	update(view) {
@@ -15127,7 +15270,7 @@ class MinimapSettingTab extends PluginSettingTab {
 			const status = () => {
 				if (!rf || !rf.lastReport) return 'No report yet. Turn the trace on, rotate the phone, wait a few seconds, then come back here.';
 				const n = rf.lastReport.split('\n').length;
-				return 'Last report: ' + n + ' lines, taken ' + new Date(rf.lastReportAt).toLocaleTimeString() + '.';
+				return rf.reports.length + ' turn(s) kept (the last five), ' + n + ' lines; the latest was taken ' + new Date(rf.lastReportAt).toLocaleTimeString() + '. Copy puts all of them on the clipboard.';
 			};
 			new Setting(rgfFold.inner)
 				.setName('Rotation trace')
@@ -15171,6 +15314,7 @@ class MinimapSettingTab extends PluginSettingTab {
 					if (rf) {
 						rf.lastReport = '';
 						rf.lastReportAt = 0;
+						rf.reports = [];
 					}
 					if (box) box.remove();
 					box = null;
@@ -15948,6 +16092,7 @@ NoteMinimapPlugin.TabArrows = TabArrows;
 NoteMinimapPlugin.TabIndicator = TabIndicator;
 NoteMinimapPlugin.NativeNav = NativeNav;
 NoteMinimapPlugin.MenuFit = MenuFit;
+NoteMinimapPlugin.OutlineSearch = OutlineSearch;
 NoteMinimapPlugin.RotationFix = RotationFix;
 NoteMinimapPlugin.NativeHeader = NativeHeader;
 NoteMinimapPlugin.SearchFind = SearchFind;
